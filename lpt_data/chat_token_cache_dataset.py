@@ -9,7 +9,6 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
-import hashlib
 import json
 from pathlib import Path
 import shutil
@@ -17,8 +16,8 @@ import tempfile
 
 import numpy as np
 
-from lpt_config import GlobalConfig
 from lpt_protocol import (
+    LPT_DS_TEMPLATE,
     THINKING_MODE_AUTO,
     THINKING_MODE_OFF,
     THINKING_MODE_ON,
@@ -51,9 +50,6 @@ from .token_cache_dataset import (
 )
 
 
-CHAT_TOKEN_CACHE_FORMAT = "lpt_chat_token_cache"
-CHAT_TOKEN_CACHE_SCHEMA_VERSION = 1
-CHAT_ENCODING_STRATEGY_VERSION = 1
 PRE_TOKENIZED_CHAT_THINKING_SUMMARY = "_lpt_chat_thinking_summary"
 _CHAT_ARRAY_FIELDS = (
     PRE_TOKENIZED_CHAT_INPUT_IDS,
@@ -82,30 +78,11 @@ def chat_cache_subdir_name(dataset_path) -> str:
     return f"{cache_subdir_name(dataset_path)}_chat"
 
 
-def _chat_tokenizer_fingerprint(tokenizer) -> dict:
-    """把词表内容纳入指纹，避免同名 tokenizer 改词表后误用旧标签。"""
-    identity = tokenizer_fingerprint(tokenizer, None)
-    vocab_reader = getattr(tokenizer, "get_vocab", None)
-    if callable(vocab_reader):
-        vocabulary = vocab_reader()
-        payload = json.dumps(vocabulary, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-        identity["vocab_sha256"] = hashlib.sha256(payload.encode("utf-8")).hexdigest()
-    backend = getattr(tokenizer, "backend_tokenizer", None)
-    if backend is not None and callable(getattr(backend, "to_str", None)):
-        identity["backend_sha256"] = hashlib.sha256(
-            backend.to_str().encode("utf-8")
-        ).hexdigest()
-    payload = json.dumps(identity, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    identity["sha256"] = hashlib.sha256(payload.encode("utf-8")).hexdigest()
-    return identity
-
-
-def _encoding_signature(*, thinking_mode, template_version, max_sequence_length, expected_types):
+def _encoding_signature(*, thinking_mode, max_sequence_length, expected_types):
     """集中定义影响四个输出序列的全部缓存策略。"""
     return {
-        "strategy_version": CHAT_ENCODING_STRATEGY_VERSION,
         "thinking_mode": str(thinking_mode),
-        "template_version": str(template_version),
+        "template": asdict(LPT_DS_TEMPLATE),
         "max_sequence_length": None if max_sequence_length is None else int(max_sequence_length),
         "expected_types": None if expected_types is None else sorted(set(expected_types)),
     }
@@ -192,7 +169,6 @@ def _build_chat_file_cache(
     *,
     expected_types,
     thinking_mode,
-    template_version,
     max_sequence_length,
     num_workers,
     chunk_bytes,
@@ -252,8 +228,6 @@ def _build_chat_file_cache(
             raise ValueError(f"没有可写入 chat token cache 的记录：{path}")
         source_key = stable_path(path)
         manifest = {
-            "format": CHAT_TOKEN_CACHE_FORMAT,
-            "schema_version": CHAT_TOKEN_CACHE_SCHEMA_VERSION,
             "created_at": datetime.now(timezone.utc).isoformat(),
             "max_sequence_length": max_sequence_length,
             "min_tokens": 1,
@@ -261,10 +235,9 @@ def _build_chat_file_cache(
             "total_records": total_records,
             "total_tokens": total_tokens,
             "source_files": [_file_fingerprint(path)],
-            "tokenizer": _chat_tokenizer_fingerprint(tokenizer),
+            "tokenizer": tokenizer_fingerprint(tokenizer, None),
             "encoding": _encoding_signature(
                 thinking_mode=thinking_mode,
-                template_version=template_version,
                 max_sequence_length=max_sequence_length,
                 expected_types=expected_types,
             ),
@@ -307,34 +280,10 @@ def _build_chat_file_cache(
 class ChatTokenCache(TokenCache):
     """四个对齐序列的只读 mmap 缓存；复用 text cache 的统计接口。"""
 
-    def __init__(self, cache_dir):
-        self.cache_dir = Path(cache_dir).expanduser().resolve()
-        with (self.cache_dir / "manifest.json").open("r", encoding="utf-8") as handle:
-            self.manifest = json.load(handle)
-        if self.manifest.get("format") != CHAT_TOKEN_CACHE_FORMAT:
-            raise ValueError("chat token cache 格式不匹配。")
-        if self.manifest.get("schema_version") != CHAT_TOKEN_CACHE_SCHEMA_VERSION:
-            raise ValueError("chat token cache schema 版本不匹配。")
-        self._shards = tuple(self.manifest.get("shards", ()))
-        self._cumulative = []
-        total = 0
-        for shard in self._shards:
-            count = int(shard["records"])
-            if count <= 0:
-                raise ValueError("chat token cache 分片记录数必须为正数。")
-            total += count
-            self._cumulative.append(total)
-        if total != int(self.manifest.get("total_records", -1)):
-            raise ValueError("chat token cache 分片记录数不匹配。")
-        for shard in self._shards:
-            root = self.cache_dir / "shards" / shard["name"]
-            for filename in (
-                "input_ids.npy", "labels.npy", "thinking_mode_ids.npy",
-                "target_channel_ids.npy", "offsets.npy", "lengths.npy", "records.jsonl",
-            ):
-                if not (root / filename).is_file():
-                    raise ValueError(f"chat token cache 分片不完整：{root / filename}")
-        self._loaded_arrays = {}
+    shard_files = (
+        "input_ids.npy", "labels.npy", "thinking_mode_ids.npy", "target_channel_ids.npy",
+        "offsets.npy", "lengths.npy", "records.jsonl",
+    )
 
     def __getitem__(self, index):
         """按源记录序号读取单条样本，供缓存校验与调试。"""
@@ -401,6 +350,19 @@ class ChatTokenCache(TokenCache):
                 yield int(value)
 
 
+def chat_cache_matches(cache, paths, *, tokenizer_identity, encoding):
+    """核对源文件、分词器和实际监督模板，只比较影响输出的编码字段。"""
+    saved_encoding = cache.manifest.get("encoding", {})
+    ranges = cache.source_record_ranges()
+    return (
+        cache.fingerprint_matches(paths)
+        and cache.manifest.get("tokenizer", {}).get("sha256") == tokenizer_identity["sha256"]
+        and all(saved_encoding.get(key) == value for key, value in encoding.items())
+        and cache.manifest.get("drop_short") is False
+        and len(cache) == ranges.get(stable_path(paths[0]), {}).get("count")
+    )
+
+
 def ensure_manifest_chat_token_cache(
     manifest_path,
     cache_dir,
@@ -408,12 +370,12 @@ def ensure_manifest_chat_token_cache(
     *,
     expected_types=None,
     thinking_mode=THINKING_MODE_AUTO,
-    template_version=None,
     max_sequence_length=None,
     num_workers=0,
     chunk_bytes=DEFAULT_JSONL_CHUNK_BYTES,
     overwrite=False,
     skip_paths=None,
+    consumed_paths=(),
     include_zero_weight=False,
 ):
     """通过通用 manifest 编排器增量构建或复用 chat cache。"""
@@ -423,29 +385,15 @@ def ensure_manifest_chat_token_cache(
         raise ValueError("max_sequence_length 必须为正整数。")
     if int(num_workers) < 0 or int(chunk_bytes) <= 0:
         raise ValueError("num_workers 不能为负数，chunk_bytes 必须为正整数。")
-    current_template_version = GlobalConfig.chat_template_version
-    template_version = current_template_version if template_version is None else template_version
-    if str(template_version) != str(current_template_version):
-        raise ValueError("指定模板版本与当前训练编码入口不一致。")
-    tokenizer_identity = _chat_tokenizer_fingerprint(tokenizer)
+    tokenizer_identity = tokenizer_fingerprint(tokenizer, None)
     encoding = _encoding_signature(
         thinking_mode=thinking_mode,
-        template_version=template_version,
         max_sequence_length=max_sequence_length,
         expected_types=expected_types,
     )
 
     def compatibility_checker(cache, paths):
-        """检查 chat 源文件、tokenizer 和对话编码策略。"""
-        ranges = cache.source_record_ranges()
-        return (
-            cache.fingerprint_matches(paths)
-            and cache.manifest.get("tokenizer", {}).get("sha256")
-            == tokenizer_identity["sha256"]
-            and cache.manifest.get("encoding") == encoding
-            and cache.manifest.get("drop_short") is False
-            and len(cache) == ranges.get(stable_path(paths[0]), {}).get("count")
-        )
+        return chat_cache_matches(cache, paths, tokenizer_identity=tokenizer_identity, encoding=encoding)
 
     def build_file(path, destination):
         """构建单个 chat 源文件 cache。"""
@@ -455,7 +403,6 @@ def ensure_manifest_chat_token_cache(
             tokenizer,
             expected_types=expected_types,
             thinking_mode=thinking_mode,
-            template_version=template_version,
             max_sequence_length=max_sequence_length,
             num_workers=num_workers,
             chunk_bytes=chunk_bytes,
@@ -481,6 +428,7 @@ def ensure_manifest_chat_token_cache(
         cache_label="chat token cache",
         overwrite=overwrite,
         skip_paths=skip_paths,
+        consumed_paths=consumed_paths,
         prepare_destination=prepare_destination,
         include_zero_weight=include_zero_weight,
     )
@@ -491,8 +439,6 @@ class ChatTokenCacheManifestDataset(TokenCacheManifestDataset):
 
     _cache_class = ChatTokenCache
     _cache_subdir_name = staticmethod(chat_cache_subdir_name)
-    _cache_format = CHAT_TOKEN_CACHE_FORMAT
-    _cache_schema_version = CHAT_TOKEN_CACHE_SCHEMA_VERSION
     _cache_min_tokens = 1
     _cache_drop_short = False
 
@@ -541,8 +487,6 @@ class ChatTokenCacheManifestDataset(TokenCacheManifestDataset):
 
 
 __all__ = [
-    "CHAT_TOKEN_CACHE_FORMAT",
-    "CHAT_TOKEN_CACHE_SCHEMA_VERSION",
     "ChatTokenCache",
     "ChatTokenCacheManifestDataset",
     "ChatTokenizedCacheRecord",

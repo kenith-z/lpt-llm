@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from collections import deque
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from functools import lru_cache
 import hashlib
+from itertools import islice
 import json
 import math
 import multiprocessing
@@ -50,6 +51,7 @@ from lpt_config import (
     DEFAULT_WARMUP_RATIO,
     DEFAULT_WEIGHT_DECAY,
     GlobalConfig,
+    TrainingOptimizationConfig,
 )
 from lpt_config.constants import DEFAULT_OPTIMIZER_TYPE, DEFAULT_GRADIENT_CHECKPOINTING
 from lpt_data import DATA_PROGRESS_RECORD_KEY, build_packed_training_batch, build_training_batch
@@ -86,11 +88,7 @@ TRAINER_STATE_NAME = "trainer_state.json"
 DATA_PROGRESS_NAME = "data_progress.json"
 METRICS_JSONL_NAME = "metrics.jsonl"
 CHECKPOINT_MANIFEST_NAME = "checkpoint_manifest.json"
-TRAINING_CHECKPOINT_FORMAT = "lpt_v2_training_checkpoint"
-TRAINING_CHECKPOINT_SCHEMA_VERSION = 1
-DATA_PROGRESS_SCHEMA_VERSION = 1
-# 保持旧常量名兼容内部引用；默认值统一由 lpt_config.constants 提供，
-# recipe/CLI 可通过 lm_loss_chunk_tokens 覆盖。
+# LM loss 分块计算的默认 token 数（降低大 vocab 显存峰值）
 LM_LOSS_CHUNK_TOKENS = DEFAULT_LM_LOSS_CHUNK_TOKENS
 THINKING_VISIBILITIES = ("hidden", "visible")
 TRAINING_EPOCH_RECORD_KEY = "_lpt_training_epoch"
@@ -204,9 +202,15 @@ class TrainingRunConfig:
     data_packing_strategy: str = "sequential"
     token_cache_dir: Path | None = None
     token_cache_enabled: bool = False
+    # 仅接收训练策略；推理量化和解码参数不进入 trainer state。
+    optimization_config: TrainingOptimizationConfig = field(default_factory=TrainingOptimizationConfig)
 
     def __post_init__(self):
         """规范化路径和数值字段，保证训练状态可以稳定序列化与续训。"""
+        if isinstance(self.optimization_config, dict):
+            self.optimization_config = TrainingOptimizationConfig.from_dict(self.optimization_config)
+        if not isinstance(self.optimization_config, TrainingOptimizationConfig):
+            raise TypeError("optimization_config 必须是 TrainingOptimizationConfig 或对应字典。")
         if self.run_id is None:
             self.run_id = f"{self.training_stage}-{uuid4().hex[:12]}"
         self.artifact_dir = Path(self.artifact_dir)
@@ -333,129 +337,42 @@ def _load_json_file(path):
     return json.loads(Path(path).read_text(encoding="utf-8"))
 
 
-def _training_state_flag(state, key, default):
-    """从 trainer_state 或内嵌 training_config 中读取布尔开关。"""
-    if key in state:
-        return bool(state[key])
-    training_config = state.get("training_config")
-    if isinstance(training_config, dict) and key in training_config:
-        return bool(training_config[key])
-    return bool(default)
-
-
-def _has_readable_torch_file(path):
-    """检查 torch 保存文件是否可读，避免半写入文件被当作可续训。"""
-    return is_torch_save_file_readable(path)
-
-
-def _checkpoint_file_entries_are_valid(root, file_entries, required_names):
-    """校验 manifest 中记录的文件是否存在且大小一致。"""
-    entries_by_name = {}
-    for entry in file_entries:
-        if not isinstance(entry, dict):
-            return False
-        name = entry.get("name")
-        if not isinstance(name, str) or not name:
-            return False
-        entries_by_name[name] = entry
-    if not set(required_names).issubset(entries_by_name):
-        return False
-    for name, entry in entries_by_name.items():
-        path = root / name
-        if not path.is_file():
-            return False
-        size_bytes = int(entry.get("size_bytes", -1))
-        if size_bytes <= 0 or path.stat().st_size != size_bytes:
-            return False
-    return True
-
-
-def _required_checkpoint_files(lora_mode, state, *, require_optimizer):
-    """根据训练模式和保存开关推导必须存在的 checkpoint 文件。"""
-    required_names = {
-        _checkpoint_payload_name(lora_mode),
-        TRAINER_STATE_NAME,
-    }
-    if require_optimizer:
-        required_names.add(OPTIMIZER_CHECKPOINT_NAME)
-    if _training_state_flag(state, "save_scheduler", False):
-        required_names.add(SCHEDULER_CHECKPOINT_NAME)
-    if bool(state.get("rng_state_saved", False)):
-        required_names.add(RNG_STATE_NAME)
-    return required_names
-
-
-def _checkpoint_manifest_is_valid(root, *, lora_mode, require_optimizer):
-    """按 v2 training checkpoint manifest 校验目录完整性。"""
-    manifest_path = _checkpoint_manifest_file(root)
-    try:
-        manifest = _load_json_file(manifest_path)
-        state = _load_json_file(_trainer_state_file(root))
-    except (OSError, json.JSONDecodeError, TypeError, ValueError):
-        return False
-
-    if manifest.get("checkpoint_format") != TRAINING_CHECKPOINT_FORMAT:
-        return False
-    if manifest.get("checkpoint_schema_version") != TRAINING_CHECKPOINT_SCHEMA_VERSION:
-        return False
-    if bool(manifest.get("lora_mode")) != bool(lora_mode):
-        return False
-    if bool(state.get("lora_mode", lora_mode)) != bool(lora_mode):
-        return False
-    if require_optimizer and not _training_state_flag(state, "save_optimizer", True):
-        return False
-    try:
-        if int(manifest.get("global_step")) != int(state.get("global_step")):
-            return False
-        if int(manifest.get("optimizer_step")) != int(state.get("optimizer_step")):
-            return False
-    except (TypeError, ValueError):
-        return False
-
-    required_names = _required_checkpoint_files(lora_mode, state, require_optimizer=require_optimizer)
-    if not _checkpoint_file_entries_are_valid(root, manifest.get("files", ()), required_names):
-        return False
-    # manifest 文件大小校验只能发现缺失/截断，torch.load 可读性校验可额外发现损坏的二进制。
-    torch_files = [root / _checkpoint_payload_name(lora_mode)]
-    if require_optimizer:
-        torch_files.append(root / OPTIMIZER_CHECKPOINT_NAME)
-    if SCHEDULER_CHECKPOINT_NAME in required_names:
-        torch_files.append(root / SCHEDULER_CHECKPOINT_NAME)
-    if RNG_STATE_NAME in required_names:
-        torch_files.append(root / RNG_STATE_NAME)
-    return all(_has_readable_torch_file(path) for path in torch_files)
-
-
-def _legacy_checkpoint_is_valid(root, *, lora_mode, require_optimizer):
-    """兼容早期无 manifest 的同分支训练目录，仅用于本项目 v2 训练续跑。"""
-    model_or_adapter = root / _checkpoint_payload_name(lora_mode)
-    trainer_state_path = _trainer_state_file(root)
-    if not root.is_dir() or not trainer_state_path.is_file():
-        return False
-    try:
-        state = _load_json_file(trainer_state_path)
-    except (OSError, json.JSONDecodeError, TypeError, ValueError):
-        return False
-    if bool(state.get("lora_mode", lora_mode)) != bool(lora_mode):
-        return False
-    if require_optimizer and not _training_state_flag(state, "save_optimizer", True):
-        return False
-    if not _has_readable_torch_file(model_or_adapter):
-        return False
-    if require_optimizer and not _has_readable_torch_file(root / OPTIMIZER_CHECKPOINT_NAME):
-        return False
-    scheduler_path = root / SCHEDULER_CHECKPOINT_NAME
-    if scheduler_path.exists() and not _has_readable_torch_file(scheduler_path):
-        return False
-    return True
-
-
 def _is_valid_training_checkpoint_root(checkpoint_root, *, lora_mode=False, require_optimizer=True):
-    """统一判断 checkpoint 根目录是否满足续训要求。"""
+    """依据实际文件、保存策略和训练步数判断 checkpoint 能否用于续训。"""
     root = Path(checkpoint_root)
-    if _checkpoint_manifest_file(root).is_file():
-        return _checkpoint_manifest_is_valid(root, lora_mode=lora_mode, require_optimizer=require_optimizer)
-    return _legacy_checkpoint_is_valid(root, lora_mode=lora_mode, require_optimizer=require_optimizer)
+    try:
+        manifest = _load_json_file(_checkpoint_manifest_file(root))
+        state = _load_json_file(_trainer_state_file(root))
+        if not isinstance(state, dict) or not isinstance(manifest, dict):
+            return False
+        if not 0 <= state["optimizer_step"] <= state["global_step"]:
+            return False
+        if (manifest["global_step"], manifest["optimizer_step"]) != (state["global_step"], state["optimizer_step"]):
+            return False
+        required = {_checkpoint_payload_name(lora_mode), TRAINER_STATE_NAME, RNG_STATE_NAME}
+        if require_optimizer:
+            required.add(OPTIMIZER_CHECKPOINT_NAME)
+        if state.get("save_scheduler"):
+            required.add(SCHEDULER_CHECKPOINT_NAME)
+        if state.get("data_progress") is not None:
+            required.add(DATA_PROGRESS_NAME)
+
+        # 仅允许本目录内的固定训练文件，直接排除重复名称及跨目录引用。
+        allowed = required | {OPTIMIZER_CHECKPOINT_NAME, SCHEDULER_CHECKPOINT_NAME, DATA_PROGRESS_NAME}
+        recorded = set()
+        for entry in manifest["files"]:
+            name, size = entry["name"], entry["size_bytes"]
+            if name not in allowed or name in recorded or not isinstance(size, int) or size <= 0:
+                return False
+            path = root / name
+            if not path.is_file() or path.stat().st_size != size:
+                return False
+            if name.endswith(".pt") and not is_torch_save_file_readable(path):
+                return False
+            recorded.add(name)
+        return required <= recorded
+    except (OSError, KeyError, TypeError, ValueError):
+        return False
 
 
 def has_complete_training_state(checkpoint_root, *, lora_mode=False):
@@ -512,8 +429,6 @@ def resolve_latest_training_checkpoint(checkpoint_root, *, lora_mode=False):
 def load_trainer_state(checkpoint_root):
     """读取 trainer_state.json。"""
     state_path = _trainer_state_file(checkpoint_root)
-    if not state_path.exists():
-        return {}
     return json.loads(state_path.read_text(encoding="utf-8"))
 
 
@@ -755,80 +670,15 @@ def _build_entry_progress_template(
 
 def _previous_progress_entries(progress):
     """把历史 data_progress entries 转成 key 索引。"""
-    if not isinstance(progress, dict):
-        return {}
-    entries = progress.get("entries")
-    if not isinstance(entries, list):
+    if progress is None:
         return {}
     result = {}
-    for entry in entries:
-        if not isinstance(entry, dict):
-            continue
-        entry_key = entry.get("entry_key")
-        if isinstance(entry_key, str) and entry_key:
-            result[entry_key] = entry
+    for entry in progress["entries"]:
+        key = entry["entry_key"]
+        if not isinstance(key, str) or not key or key in result:
+            raise ValueError("数据进度中存在无效或重复的 entry_key。")
+        result[key] = entry
     return result
-
-
-def _recover_zero_weight_resume_progress(template, previous_entry):
-    """定向修复旧暂停账本归零的采样计划，避免凭空解释部分样本游标。
-
-    旧实现暂停数据集时会把源指纹与计划规模覆盖为零，但保留训练计数。
-    只有已完成整轮、恢复全量 weight=1 且样本规模一致时，才有足够信息
-    重建每轮样本规模。历史源内容指纹已经丢失，必须明确告知无法回溯核验。
-    """
-    if not previous_entry:
-        return previous_entry
-    previous_policy = previous_entry.get("plan_policy")
-    if not (
-        not previous_entry.get("active", True)
-        and isinstance(previous_policy, dict)
-        and float(previous_policy.get("weight", -1)) == 0.0
-        and int(previous_policy.get("selected_count", -1)) == 0
-        and int(previous_entry.get("planned_sample_count_per_epoch", -1)) == 0
-        and int(previous_entry.get("total_consumed_samples", 0) or 0) > 0
-    ):
-        return previous_entry
-
-    policy = template["plan_policy"]
-    completed_epochs = int(previous_entry.get("completed_epochs", 0) or 0)
-    raw_ordinals = previous_entry.get("consumed_ordinals_in_current_epoch", [])
-    consumed_ordinals = {int(value) for value in raw_ordinals}
-    consumed_current = int(previous_entry.get("consumed_in_current_epoch", 0) or 0)
-    completed_samples = int(previous_entry["total_consumed_samples"]) - consumed_current
-    selected_count = int(policy["selected_count"])
-    # 已归零的计划无法恢复子集身份；只修复完整全量采样，保留其他保护。
-    safe_to_recover = (
-        completed_epochs > 0
-        and completed_samples == completed_epochs * selected_count
-        and consumed_current == len(consumed_ordinals)
-        and all(0 <= value < selected_count for value in consumed_ordinals)
-        and policy["weight"] == 1.0
-        and policy["sample_limit"] is None
-        and previous_policy.get("sample_limit") is None
-        and policy["repeat_count"] == 1
-        and policy["base_indices_hash"] is None
-        and policy["extra_indices_hash"] == _hash_int_tuple(())
-        and selected_count == int(template["source_record_count"])
-    )
-    if not safe_to_recover:
-        raise ValueError(
-            f"旧暂停账本缺少数据集活跃采样计划: {template['entry_name']}。"
-            "无法安全恢复当前样本游标；请使用暂停前的 checkpoint，"
-            "或在核对数据后重置该数据集进度。"
-        )
-
-    recovered = dict(previous_entry)
-    recovered["plan_policy"] = dict(policy)
-    recovered["planned_sample_count_per_epoch"] = selected_count
-    recovered["source_record_count"] = int(template["source_record_count"])
-    recovered["source_content_hash"] = None
-    print(
-        f"续训修复旧暂停账本: {template['entry_name']}。"
-        "已根据完成轮次恢复全量采样计划；历史源内容指纹已丢失，"
-        "无法核验暂停前的文件内容，本次将重新建立源指纹。"
-    )
-    return recovered
 
 
 def _validate_resume_entry_progress(template, previous_entry):
@@ -839,7 +689,7 @@ def _validate_resume_entry_progress(template, previous_entry):
     if previous_consumed <= 0:
         return
     previous_policy = previous_entry.get("plan_policy")
-    if previous_policy is not None and previous_policy != template["plan_policy"]:
+    if previous_policy != template["plan_policy"]:
         raise ValueError(
             f"续训检测到数据集训练策略变化: {template['entry_name']}。"
             "除 weight=0/移除跳过外，已训练数据集不允许修改 weight 或 sample_limit。"
@@ -850,9 +700,9 @@ def _validate_resume_entry_progress(template, previous_entry):
             "请把新增内容作为新的 manifest 数据集，或重置该数据集进度后再训练。"
         )
     previous_hash = previous_entry.get("source_content_hash")
-    if previous_hash and previous_hash != template["source_content_hash"]:
+    if previous_hash != template["source_content_hash"]:
         raise ValueError(
-            f"续训检测到数据集内容被修改: {template['path']}。"
+            f"续训检测到数据集内容被修改或无法验证原编码指纹: {template['path']}。"
             "为避免进度错位，请恢复原文件或重置该数据集进度。"
         )
 
@@ -922,16 +772,6 @@ class DataProgressTracker:
                 source_fingerprint=source_fingerprints.get(entry_key),
             )
             previous_entry = previous_entries.get(entry_key)
-            if (
-                getattr(dataset, "uses_token_cache", False)
-                and previous_entry is not None
-                and isinstance(previous_entry.get("source_content_hash"), str)
-                and previous_entry["source_content_hash"] != template["source_content_hash"]
-            ):
-                # 旧进度记录的是 JSONL 内容哈希；cache 后端指纹不同，但源文件
-                # 一致性已由 cache manifest 的 stat+头尾采样校验保证。沿用旧哈希
-                # 可以避免续训误报“数据集内容被修改”。
-                template["source_content_hash"] = previous_entry["source_content_hash"]
             if not active:
                 inactive = dict(template)
                 if previous_entry:
@@ -951,7 +791,6 @@ class DataProgressTracker:
                 self.inactive_entries[entry_key] = inactive
                 continue
 
-            previous_entry = _recover_zero_weight_resume_progress(template, previous_entry)
             _validate_resume_entry_progress(template, previous_entry)
             consumed_ordinals = set()
             completed_epochs = 0
@@ -961,14 +800,13 @@ class DataProgressTracker:
                     self.target_total_epochs,
                 )
                 if completed_epochs < self.target_total_epochs:
-                    raw_ordinals = previous_entry.get("consumed_ordinals_in_current_epoch", [])
-                    if not isinstance(raw_ordinals, list):
-                        raw_ordinals = []
-                    consumed_ordinals = {
-                        int(value)
-                        for value in raw_ordinals
-                        if 0 <= int(value) < int(template["planned_sample_count_per_epoch"])
-                    }
+                    raw_ordinals = previous_entry["consumed_ordinals_in_current_epoch"]
+                    consumed_ordinals = set(raw_ordinals)
+                    planned = template["planned_sample_count_per_epoch"]
+                    if len(consumed_ordinals) != len(raw_ordinals) or any(
+                        type(value) is not int or not 0 <= value < planned for value in consumed_ordinals
+                    ):
+                        raise ValueError(f"训练进度中的样本序号重复或越界: {entry_key}")
             template["completed_epochs"] = completed_epochs
             template["consumed_ordinals_in_current_epoch"] = consumed_ordinals
             template["consumed_in_current_epoch"] = len(consumed_ordinals)
@@ -1075,7 +913,6 @@ class DataProgressTracker:
         if not self.enabled:
             return None
         return {
-            "schema_version": DATA_PROGRESS_SCHEMA_VERSION,
             "path": DATA_PROGRESS_NAME,
             "manifest_path": None if self.manifest_path is None else _progress_path_string(self.manifest_path),
             "active_entry_count": len(self.entries),
@@ -1114,7 +951,6 @@ class DataProgressTracker:
             )
             entries.append(normalized)
         return {
-            "schema_version": DATA_PROGRESS_SCHEMA_VERSION,
             "training_stage": config.training_stage,
             "run_id": config.run_id,
             "global_step": int(global_step),
@@ -1404,14 +1240,12 @@ class _TrainingBatchCollator:
         self.tokenizer = tokenizer
         self.config = config
         self.target_device_type = str(target_device_type)
-        self.chat_template_version = GlobalConfig.chat_template_version
         self.pad_to_multiple_of = GlobalConfig.pad_to_multiple_of
         self.train_max_sequence_length = GlobalConfig.train_max_sequence_length
 
     def __call__(self, samples):
         # spawn worker 会重新导入模块；显式恢复影响 batch 形状和模板的运行配置。
         GlobalConfig.device = torch.device(self.target_device_type)
-        GlobalConfig.chat_template_version = self.chat_template_version
         GlobalConfig.pad_to_multiple_of = self.pad_to_multiple_of
         GlobalConfig.train_max_sequence_length = self.train_max_sequence_length
         batch = _build_batch_tensors(
@@ -1720,6 +1554,26 @@ def _build_data_pipeline_runtime_metadata(
     }
 
 
+def _validate_training_batch(model, batch):
+    """在 H2D 前校验实际参与计算的索引；续训时以 checkpoint 模型的表大小为准。"""
+    length = batch["rope_sequence_length"]
+    limit = model.training_rope_cache_max_sequence_length
+    if not 0 < length <= limit:
+        raise ValueError(f"训练位置长度 {length} 超出 LongRoPE2 缓存范围 [1, {limit}]。")
+    for name, size in (
+        ("input_ids", model.vocabulary_size),
+        ("thinking_mode_ids", model.config.thinking_mode_count),
+        ("target_channel_ids", model.config.thinking_channel_count),
+    ):
+        ids = batch[name]
+        if ((ids < 0) | (ids >= size)).any():
+            raise ValueError(f"训练批次的 {name} 必须位于 [0, {size})。")
+    labels = batch["labels"]
+    if (((labels < 0) & (labels != -100)) | (labels >= model.vocabulary_size)).any():
+        raise ValueError(f"训练批次的 labels 必须为 -100 或位于 [0, {model.vocabulary_size})。")
+    return batch
+
+
 def _move_batch(batch, device, *, non_blocking=False):
     """把 batch 内 tensor 移动到目标设备，非 tensor 元数据保持原样。"""
     moved = {}
@@ -1793,9 +1647,8 @@ def _compute_lm_loss(
         # reduction="sum" 后统一除以有效 target 数，避免不同 chunk 有效 token 数不等导致加权偏差。
         chunk_logits = flat_logits[start:end]
         # CUDA 下 autocast 的 bf16/fp16 logits 直接交给 cross_entropy（内部按
-        # fp32 计算），避免每个 chunk 额外创建 fp32 拷贝：峰值显存减半、kernel
-        # 数减半，显存受限场景下的训练吞吐明显改善。CPU/fp32 路径保持 float()
-        # 兼容（对 fp32 是 no-op）。
+        # fp32 计算），避免每个 chunk 额外创建 fp32 拷贝，峰值显存减半、kernel
+        # 数减半，显存受限场景下训练吞吐明显改善。
         chunk_input = (
             chunk_logits
             if chunk_logits.is_cuda
@@ -1812,8 +1665,8 @@ def _compute_lm_loss(
     return loss_sum / valid_target_count, valid_target_count
 
 
-def _forward_batch(model, batch):
-    """训练前向入口：明确关闭 KV cache，避免训练 K/V 写入 Paged KV 页池。"""
+def _run_batch_model(model, batch, **output_options):
+    """loss 与完整 logits 共用相同的输入和隔离策略，均无需跨请求状态。"""
     return model(
         batch["input_ids"],
         attention_mask=batch["attention_mask"],
@@ -1826,13 +1679,49 @@ def _forward_batch(model, batch):
         use_kv_cache=False,
         collect_runtime_state=False,
         rope_sequence_length=batch["rope_sequence_length"],
-        validate_control_ids=False,
+        **output_options,
     )
 
 
-def _autocast_enabled(device):
-    """判断当前设备和全局 dtype 是否允许 autocast。"""
-    return device.type == "cuda" and GlobalConfig.autocast_dtype in {
+def _forward_batch(model, batch, *, return_auxiliary_losses=False):
+    """返回完整 logits，供需要逐位置输出的调用方使用。"""
+    result = _run_batch_model(
+        model, batch, labels=batch.get("labels") if return_auxiliary_losses else None,
+    )
+    if return_auxiliary_losses:
+        return result['logits'], result['layer_states'], result.get('loss_dict', {})
+    return result['logits'], result['layer_states']
+
+
+def _forward_batch_loss(model, batch, chunk_tokens, optimization_config=None):
+    """只返回标量损失。周期验证省略训练策略，仅计算主语言模型损失。"""
+    losses = _run_batch_model(
+        model, batch, labels=batch["labels"], loss_chunk_tokens=chunk_tokens,
+        compute_draft=optimization_config is not None and optimization_config.dspark_draft_loss_weight > 0,
+        compute_confidence=optimization_config is not None and optimization_config.dspark_confidence_loss_weight > 0,
+    )["loss_dict"]
+    if optimization_config is None:
+        return losses["lm_loss"]
+    return _combine_training_losses(losses["lm_loss"], losses, optimization_config)
+
+
+def _combine_training_losses(lm_loss, auxiliary_losses, optimization_config):
+    """按训练策略组合主损失和辅助损失；零权重不向对应预测头传播梯度。"""
+    if lm_loss is None:
+        return None
+    loss = lm_loss
+    for name, weight in (
+        ("draft_loss", optimization_config.dspark_draft_loss_weight),
+        ("confidence_loss", optimization_config.dspark_confidence_loss_weight),
+    ):
+        if weight and name in auxiliary_losses:
+            loss = loss + weight * auxiliary_losses[name]
+    return loss
+
+
+def _autocast_enabled(device, dtype):
+    """依据当前模型精度判断是否启用 autocast，避免进程全局状态影响训练。"""
+    return device.type == "cuda" and dtype in {
         torch.float16,
         torch.bfloat16,
     }
@@ -1903,52 +1792,43 @@ def _evaluate_model(model, tokenizer, eval_dataset, config, device):
     if eval_dataset is None:
         return None
     was_training = model.training
+    autocast_dtype = next(model.parameters()).dtype
     model.eval()
-    losses = []
+    loss_sum = torch.zeros((), dtype=torch.float32, device=device)
+    evaluated_batches = 0
     token_count = 0
     max_eval_batches = None if config.eval_max_batches is None else int(config.eval_max_batches)
     eval_batch_size = int(config.eval_batch_size or 1)
-    for batch_index, samples in enumerate(
-        _batch_iterator(
-            eval_dataset,
-            batch_size=eval_batch_size,
-            epochs=1,
-            max_steps=max_eval_batches,
-        ),
-        start=1,
-    ):
-        # eval 使用相同 sequence packing 和 LongRoPE2 最大长度配置，确保验证口径接近训练。
-        batch = _move_batch(_build_batch_tensors(samples, tokenizer, config), device)
-        with torch.autocast(
-            device_type=device.type,
-            dtype=GlobalConfig.autocast_dtype,
-            enabled=_autocast_enabled(device),
-        ):
-            logits, _states = _forward_batch(model, batch)
-            loss, valid_targets = _compute_lm_loss(
-                logits,
-                batch["labels"],
-                valid_target_count=batch["valid_target_count"],
-                chunk_tokens=config.lm_loss_chunk_tokens,
-            )
-        if loss is not None:
-            losses.append(loss.detach())
+    try:
+        records = iter(eval_dataset)
+        if max_eval_batches is not None:
+            records = islice(records, max_eval_batches * eval_batch_size)
+        while samples := list(islice(records, eval_batch_size)):
+            batch = _validate_training_batch(model, _build_batch_tensors(samples, tokenizer, config))
+            valid_targets = batch["valid_target_count"]
+            if valid_targets == 0:
+                continue
+            batch = _move_batch(batch, device)
+            with torch.autocast(
+                device_type=device.type,
+                dtype=autocast_dtype,
+                enabled=_autocast_enabled(device, autocast_dtype),
+            ):
+                loss_sum += _forward_batch_loss(model, batch, config.lm_loss_chunk_tokens)
             token_count += valid_targets
-        # eval 不需要保留 logits 或辅助状态；及时释放，避免长样本影响后续短样本显存。
-        del logits, _states, loss, batch
-        if max_eval_batches is not None and batch_index >= max_eval_batches:
-            break
-    if was_training:
-        model.train()
-    if not losses:
+            evaluated_batches += 1
+            del batch
+    finally:
+        model.train(was_training)
+    if not evaluated_batches:
         return None
     # 验证阶段只在汇总时同步一次，避免每个 eval batch 都阻塞主线程。
-    eval_loss = float(torch.stack(losses).mean().cpu())
+    eval_loss = float((loss_sum / evaluated_batches).cpu())
     return {
         "eval_loss": eval_loss,
         "eval_ppl": math.exp(eval_loss) if eval_loss < 80 else float("inf"),
         "eval_target_tokens": token_count,
-        "eval_batches": len(losses),
+        "eval_batches": evaluated_batches,
     }
 
 
@@ -2160,30 +2040,15 @@ def _save_artifact_data_progress_snapshot(config, data_progress):
     )
 
 
-def _build_checkpoint_manifest(checkpoint_root, config, trainer_state, file_names):
-    """构造 checkpoint_manifest，用于发布前后完整性校验。"""
-    return {
-        "checkpoint_format": TRAINING_CHECKPOINT_FORMAT,
-        "checkpoint_schema_version": TRAINING_CHECKPOINT_SCHEMA_VERSION,
-        "training_stage": config.training_stage,
-        "lora_mode": bool(config.lora_mode),
-        "global_step": int(trainer_state.get("global_step", 0)),
-        "optimizer_step": int(trainer_state.get("optimizer_step", 0)),
-        "files": [
-            {
-                "name": name,
-                "size_bytes": int((Path(checkpoint_root) / name).stat().st_size),
-            }
-            for name in file_names
-        ],
+def _save_checkpoint_manifest(checkpoint_root, file_names, trainer_state):
+    """记录原子发布的文件大小和步数，检测不同步的同尺寸训练状态混入。"""
+    root = Path(checkpoint_root)
+    manifest = {
+        "global_step": trainer_state["global_step"],
+        "optimizer_step": trainer_state["optimizer_step"],
+        "files": [{"name": name, "size_bytes": (root / name).stat().st_size} for name in file_names],
     }
-
-
-def _save_checkpoint_manifest(checkpoint_root, config, trainer_state, file_names):
-    """保存 checkpoint manifest。"""
-    manifest_path = _checkpoint_manifest_file(checkpoint_root)
-    manifest = _build_checkpoint_manifest(checkpoint_root, config, trainer_state, file_names)
-    atomic_write_text(manifest_path, json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    atomic_write_text(_checkpoint_manifest_file(root), json.dumps(manifest, indent=2), encoding="utf-8")
 
 
 def _staging_checkpoint_root(checkpoint_root):
@@ -2241,16 +2106,10 @@ def _capture_training_rng_state():
 
 def _restore_training_rng_state(payload):
     """恢复 checkpoint 随机状态；CUDA 设备数变化时恢复可对应的前缀设备。"""
-    if not isinstance(payload, dict):
-        return False
-    python_state = payload.get("python")
-    torch_cpu_state = payload.get("torch_cpu")
-    if python_state is not None:
-        random.setstate(python_state)
-    if isinstance(torch_cpu_state, torch.Tensor):
-        torch.set_rng_state(torch_cpu_state.cpu())
+    random.setstate(payload["python"])
+    torch.set_rng_state(payload["torch_cpu"].cpu())
     if torch.cuda.is_available():
-        cuda_states = payload.get("torch_cuda") or ()
+        cuda_states = payload["torch_cuda"]
         for device_index, cuda_state in enumerate(
             tuple(cuda_states)[: torch.cuda.device_count()]
         ):
@@ -2259,11 +2118,9 @@ def _restore_training_rng_state(payload):
 
 
 def _load_training_rng_state(checkpoint_root):
-    """按需加载 RNG 文件，兼容尚未包含该文件的早期 v2 checkpoint。"""
+    """恢复发布时保存的随机状态。"""
     rng_path = Path(checkpoint_root) / RNG_STATE_NAME
-    if not rng_path.is_file():
-        return False
-    payload = torch.load(rng_path, map_location="cpu", weights_only=False)
+    payload = torch.load(rng_path, map_location="cpu", weights_only=True)
     return _restore_training_rng_state(payload)
 
 
@@ -2315,7 +2172,7 @@ def _save_checkpoint(
         if data_progress is not None:
             _save_data_progress(staging_root, data_progress)
             file_names.append(DATA_PROGRESS_NAME)
-        _save_checkpoint_manifest(staging_root, config, trainer_state, file_names)
+        _save_checkpoint_manifest(staging_root, file_names, trainer_state)
         if not _is_valid_training_checkpoint_root(
             staging_root,
             lora_mode=bool(config.lora_mode),
@@ -2417,8 +2274,6 @@ def _build_longrope2_training_strategy(config):
 def _new_thinking_training_summary(config):
     """创建本次训练累计 thinking 统计。"""
     return {
-        "schema_version": 1,
-        "legacy_text_tags_supported": False,
         "training_thinking_mode": config.thinking_mode,
         "training_thinking_visibility": config.thinking_visibility,
         "training_visibility_affects_loss": False,
@@ -2525,7 +2380,6 @@ def _build_trainer_state(
         "deterministic_algorithms": bool(config.deterministic_algorithms),
         "save_optimizer": bool(config.save_optimizer),
         "save_scheduler": bool(config.save_scheduler),
-        "rng_state_saved": True,
         "save_inference_weights": bool(config.save_inference_weights),
         "eval_batch_size": config.eval_batch_size,
         "eval_max_batches": None if config.eval_max_batches is None else int(config.eval_max_batches),
@@ -2544,11 +2398,10 @@ def _load_optimizer_scheduler_state(checkpoint_root, optimizer, scheduler):
     """从 checkpoint 目录恢复 optimizer/scheduler 状态。"""
     root = Path(checkpoint_root)
     optimizer_path = root / OPTIMIZER_CHECKPOINT_NAME
-    if optimizer_path.exists():
-        optimizer.load_state_dict(torch.load(optimizer_path, map_location="cpu", weights_only=False))
+    optimizer.load_state_dict(torch.load(optimizer_path, map_location="cpu", weights_only=True))
     scheduler_path = root / SCHEDULER_CHECKPOINT_NAME
     if scheduler is not None and scheduler_path.exists():
-        scheduler.load_state_dict(torch.load(scheduler_path, map_location="cpu", weights_only=False))
+        scheduler.load_state_dict(torch.load(scheduler_path, map_location="cpu", weights_only=True))
 
 
 def train(
@@ -2562,13 +2415,20 @@ def train(
     """执行 LPT v2 训练，并保存 latest checkpoint 与推理权重。"""
     if not isinstance(config, TrainingRunConfig):
         raise TypeError("config 必须是 TrainingRunConfig。")
+
     configure_training_runtime(
         config.seed,
         deterministic=bool(config.deterministic_algorithms),
     )
     device = next(model.parameters()).device
+    autocast_dtype = next(model.parameters()).dtype
     GlobalConfig.device = device
     model.train()
+
+    if config.optimization_config.qat_enabled:
+        from lpt_runtime.quantization.qat import replace_linear_with_qat
+
+        replace_linear_with_qat(model, qat_enabled=False, weight_dtype="fp8")
 
     # 根据配置启用梯度检查点
     if config.gradient_checkpointing:
@@ -2597,10 +2457,9 @@ def train(
     best_checkpoint_global_step = None
     resume_checkpoint = None
     resume_state = {}
-    if config.resume_checkpoint and has_complete_training_state(
-        config.resume_checkpoint,
-        lora_mode=config.lora_mode,
-    ):
+    if config.resume_checkpoint is not None:
+        if not has_complete_training_state(config.resume_checkpoint, lora_mode=config.lora_mode):
+            raise ValueError(f"续训 checkpoint 文件缺失或损坏: {config.resume_checkpoint}")
         # resume 只在完整训练状态存在时启用；缺 optimizer 的目录不会被当作可续训来源。
         resume_checkpoint = config.resume_checkpoint
         resume_state = load_trainer_state(resume_checkpoint)
@@ -2711,7 +2570,7 @@ def train(
                 worker_count=data_worker_count,
             )
             device_batch_iterator = _iter_device_batches(
-                training_batch_iterator,
+                (_validate_training_batch(model, cpu_batch) for cpu_batch in training_batch_iterator),
                 device,
                 async_h2d=pin_memory,
             )
@@ -2727,29 +2586,38 @@ def train(
             progress_samples = batch.pop("_progress_samples", ())
             thinking_summary_delta = batch.pop("_thinking_summary_delta", {})
             token_count = int(batch["token_count"])
-            valid_target_count = int(batch["valid_target_count"])
+            valid_targets = int(batch["valid_target_count"])
+            if valid_targets == 0:
+                # 截断可能清空全部监督。记录已检查记录，避免续训时再次读取。
+                data_progress_tracker.update_after_batch(progress_samples)
+                del batch
+                continue
             packed_rows = int(batch["input_ids"].size(0))
             sequence_length = int(batch["input_ids"].size(1))
             padded_tokens = packed_rows * sequence_length
             attention_token_square = packed_rows * sequence_length * sequence_length
+            if config.optimization_config.qat_enabled:
+                from lpt_runtime.quantization.qat import QATLinear
+
+                qat_active = bool(
+                    config.optimization_config.qat_fake_quant
+                    and global_step >= int(config.optimization_config.qat_start_step)
+                )
+                for module in model.modules():
+                    if isinstance(module, QATLinear):
+                        if qat_active:
+                            module.enable_qat()
+                        else:
+                            module.disable_qat()
             _reset_cuda_peak_memory_stats(device)
             with torch.autocast(
                 device_type=device.type,
-                dtype=GlobalConfig.autocast_dtype,
-                enabled=_autocast_enabled(device),
+                dtype=autocast_dtype,
+                enabled=_autocast_enabled(device, autocast_dtype),
             ):
-                logits, _states = _forward_batch(model, batch)
-                loss, valid_targets = _compute_lm_loss(
-                    logits,
-                    batch["labels"],
-                    valid_target_count=valid_target_count,
-                    chunk_tokens=config.lm_loss_chunk_tokens,
+                loss = _forward_batch_loss(
+                    model, batch, config.lm_loss_chunk_tokens, config.optimization_config,
                 )
-            if loss is None:
-                # 无监督 token 的 batch 无法产生梯度，但必须标记为已检查，避免续训反复读取。
-                data_progress_tracker.update_after_batch(progress_samples)
-                del logits, _states, batch
-                continue
             scaled_loss = loss / int(config.gradient_accumulation_steps)
             scaled_loss.backward()
             accumulated_steps += 1
@@ -2763,9 +2631,7 @@ def train(
                 thinking_summary_delta,
             )
             data_progress_tracker.update_after_batch(progress_samples)
-            # backward 后计算图已释放；这些大张量不再参与后续日志/checkpoint。
-            # 主动删除可避免上一轮长序列 logits 在下一轮短序列 forward 期间仍占用显存。
-            del logits, _states, loss, scaled_loss, batch
+            del loss, scaled_loss, batch
 
             if accumulated_steps >= int(config.gradient_accumulation_steps):
                 if config.max_grad_norm and float(config.max_grad_norm) > 0:

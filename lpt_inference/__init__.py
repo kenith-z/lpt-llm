@@ -9,10 +9,18 @@ from .inference import (
     run_chat_session,
     stream_generate_response_events,
 )
+from .model_loader import configure_inference_model, load_model_for_inference
 from .session import InferenceSession
+from .request import decode, prefill
+from .speculative import speculative_decode
 from .visualization import display_checkpoint_summary, display_model_parameter_summary
 
 __all__ = [
+    "prefill",
+    "decode",
+    "speculative_decode",
+    "configure_inference_model",
+    "load_model_for_inference",
     "GenerationResult",
     "GenerationStreamEvent",
     "InferenceSession",

@@ -6,6 +6,8 @@ from dataclasses import dataclass, field
 
 import torch
 
+from .request import validate_inference_inputs
+
 
 @dataclass
 class InferenceSession:
@@ -17,15 +19,13 @@ class InferenceSession:
     thinking_mode_ids: list[int] = field(default_factory=list)
     target_channel_ids: list[int] = field(default_factory=list)
     layer_states: tuple | None = None
+    mtp_hidden_states: tuple | None = None
 
     def _release_model_state(self):
         """释放模型内与本 request_id 绑定的 Paged KV、RetNet 和 xLSTM 状态。"""
-        if hasattr(self.model, "reset_request_state"):
-            self.model.reset_request_state(self.request_id)
-        if hasattr(self.model, "release_retnet_assist_state"):
-            self.model.release_retnet_assist_state(self.request_id, reason="session_reset")
-        if hasattr(self.model, "release_xlstm_memory_state"):
-            self.model.release_xlstm_memory_state(self.request_id, reason="session_reset")
+        self.model.reset_request_state(self.request_id)
+        self.model.release_retnet_assist_state(self.request_id, reason="session_reset")
+        self.model.release_xlstm_memory_state(self.request_id, reason="session_reset")
 
     def reset(self):
         """清空本会话缓存。"""
@@ -34,75 +34,77 @@ class InferenceSession:
         self.thinking_mode_ids.clear()
         self.target_channel_ids.clear()
         self.layer_states = None
+        self.mtp_hidden_states = None
 
     @property
     def device(self):
         """返回模型当前主设备。"""
         return next(self.model.parameters()).device
 
-    def _full_attention_mask(self):
-        """生成覆盖当前会话全部 token 的 attention mask。"""
-        return torch.ones(1, len(self.token_ids), dtype=torch.long, device=self.device)
-
-    def _control_tensor(self, values):
-        """把会话控制 id 列表转为模型输入张量。"""
-        return torch.tensor([values], dtype=torch.long, device=self.device)
-
     def prefill(self, input_ids, *, thinking_mode_ids=None, target_channel_ids=None):
-        """用完整 prompt 初始化缓存。"""
-        self.reset()
-        self.token_ids.extend(int(value) for value in input_ids)
-        thinking_mode_values = [0] * len(input_ids) if thinking_mode_ids is None else list(thinking_mode_ids)
-        target_channel_values = [0] * len(input_ids) if target_channel_ids is None else list(target_channel_ids)
-        if len(thinking_mode_values) != len(input_ids) or len(target_channel_values) != len(input_ids):
-            raise ValueError("thinking_mode_ids / target_channel_ids 长度必须与 input_ids 一致。")
-        self.thinking_mode_ids.extend(int(value) for value in thinking_mode_values)
-        self.target_channel_ids.extend(int(value) for value in target_channel_values)
-        tensor = torch.tensor([self.token_ids], dtype=torch.long, device=self.device)
-        logits, states = self.model.prefill(
-            tensor,
-            thinking_mode_ids=self._control_tensor(self.thinking_mode_ids),
-            target_channel_ids=self._control_tensor(self.target_channel_ids),
-            request_id=self.request_id,
+        """先校验请求，再替换已有历史，避免错误 prompt 清空可用状态。"""
+        tokens = [int(value) for value in input_ids]
+        thinking = [0] * len(tokens) if thinking_mode_ids is None else list(map(int, thinking_mode_ids))
+        channels = [0] * len(tokens) if target_channel_ids is None else list(map(int, target_channel_ids))
+        inputs = torch.tensor([tokens], dtype=torch.long)
+        modes = torch.tensor([thinking], dtype=torch.long)
+        targets = torch.tensor([channels], dtype=torch.long)
+        validate_inference_inputs(
+            self.model, inputs, thinking_mode_ids=modes, target_channel_ids=targets, request_id=self.request_id,
         )
+        self.reset()
+        optimization = getattr(self.model, "inference_optimization_config", None)
+        collect_hidden = (
+            (getattr(optimization, "dspark_block_size", 0) or 0) > 1
+            and getattr(self.model, "markov_head", None) is not None
+        )
+        result = self.model.prefill(
+            inputs.to(self.device), thinking_mode_ids=modes.to(self.device),
+            output_hidden_states=collect_hidden,
+            target_channel_ids=targets.to(self.device), request_id=self.request_id,
+        )
+        logits, states = result[:2]
+        if collect_hidden:
+            self.mtp_hidden_states = tuple(value[:, -1:].clone() for value in result[2])
+        self.token_ids, self.thinking_mode_ids, self.target_channel_ids = tokens, thinking, channels
         self.layer_states = tuple(states)
         return logits
 
     def rebuild_on_switch(self, *, last_thinking_mode_id=None, last_target_channel_id=None):
-        """按当前 token 序列重建缓存，用于 LongRoPE2 策略切换后的显式恢复。"""
+        """以完整历史重建 KV，控制通道的更新与重建同时生效。"""
         if not self.token_ids:
             raise ValueError("当前 session 没有可重建的上下文。")
-        self._release_model_state()
+        thinking = self.thinking_mode_ids.copy()
+        channels = self.target_channel_ids.copy()
         if last_thinking_mode_id is not None:
-            self.thinking_mode_ids[-1] = int(last_thinking_mode_id)
+            thinking[-1] = int(last_thinking_mode_id)
         if last_target_channel_id is not None:
-            self.target_channel_ids[-1] = int(last_target_channel_id)
-        tensor = torch.tensor([self.token_ids], dtype=torch.long, device=self.device)
-        logits, states = self.model.prefill(
-            tensor,
-            thinking_mode_ids=self._control_tensor(self.thinking_mode_ids),
-            target_channel_ids=self._control_tensor(self.target_channel_ids),
-            request_id=self.request_id,
-        )
-        self.layer_states = tuple(states)
-        return logits
+            channels[-1] = int(last_target_channel_id)
+        return self.prefill(self.token_ids, thinking_mode_ids=thinking, target_channel_ids=channels)
 
     def append(self, token_id, *, thinking_mode_id=0, target_channel_id=0):
-        """追加一个 token 并执行 decode。"""
+        """在 CPU 校验 token 后提交 decode；失败的输入不会推进会话历史。"""
+        inputs = torch.tensor([[int(token_id)]], dtype=torch.long)
+        modes = torch.tensor([[int(thinking_mode_id)]], dtype=torch.long)
+        targets = torch.tensor([[int(target_channel_id)]], dtype=torch.long)
+        mask = torch.ones(1, len(self.token_ids) + 1, dtype=torch.long)
+        validate_inference_inputs(
+            self.model, inputs, attention_mask=mask, thinking_mode_ids=modes, target_channel_ids=targets,
+            layer_states=self.layer_states, request_id=self.request_id,
+        )
+        collect_hidden = self.mtp_hidden_states is not None
+        result = self.model.decode(
+            inputs.to(self.device), attention_mask=mask.to(self.device),
+            output_hidden_states=collect_hidden,
+            thinking_mode_ids=modes.to(self.device), target_channel_ids=targets.to(self.device),
+            layer_states=self.layer_states, request_id=self.request_id,
+        )
+        logits, states = result[:2]
+        if collect_hidden:
+            self.mtp_hidden_states = result[2]
         self.token_ids.append(int(token_id))
         self.thinking_mode_ids.append(int(thinking_mode_id))
         self.target_channel_ids.append(int(target_channel_id))
-        next_input = torch.tensor([[int(token_id)]], dtype=torch.long, device=self.device)
-        # decode 只输入新 token，但 attention_mask 必须覆盖完整上下文长度，
-        # 这样模型能把新 token 与已缓存的历史 K/V 对齐。
-        logits, states = self.model.decode(
-            next_input,
-            attention_mask=self._full_attention_mask(),
-            thinking_mode_ids=torch.tensor([[int(thinking_mode_id)]], dtype=torch.long, device=self.device),
-            target_channel_ids=torch.tensor([[int(target_channel_id)]], dtype=torch.long, device=self.device),
-            layer_states=self.layer_states,
-            request_id=self.request_id,
-        )
         self.layer_states = tuple(states)
         return logits
 

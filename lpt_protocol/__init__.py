@@ -2,11 +2,11 @@
 
 这个包负责两类长期稳定的约定：
 - 结构化消息如何渲染为模型可训练/可推理的字符串模板
-- 模板版本如何集中管理，避免训练和推理各写一套协议
+- 训练和推理共享的角色、通道和模板内容
 """
 
 from .template import (
-    DEFAULT_TEMPLATE_VERSION,
+    LPT_DS_TEMPLATE,
     DS_BOS_TOKEN,
     DS_EOS_TOKEN,
     DS_PAD_TOKEN,
@@ -24,7 +24,6 @@ from .template import (
     THINKING_MODE_TO_ID,
     THINKING_MODES,
     TemplateSpec,
-    get_template_spec,
     normalize_target_channel,
     normalize_thinking_mode,
     render_prompt_from_messages,

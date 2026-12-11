@@ -4,6 +4,8 @@ from pathlib import Path
 
 import torch
 
+from .training_config import TrainingOptimizationConfig
+
 from .constants import (
     ARTIFACT_ROOT_DIR,
     CHAT_LORA_ARTIFACT_DIR,
@@ -18,7 +20,6 @@ from .constants import (
     CHAT_SFT_LEARNING_RATE,
     CHAT_SFT_MANIFEST_PATH,
     CHAT_SFT_WARMUP_RATIO,
-    CHAT_TEMPLATE_VERSION,
     DEFAULT_DATA_NUM_WORKERS,
     DEFAULT_DATA_READER_CHUNK_BYTES,
     DEFAULT_DATA_READER_NUM_WORKERS,
@@ -45,6 +46,9 @@ from .constants import (
     DEFAULT_GENERATION_TEMPERATURE,
     DEFAULT_GENERATION_TOP_K,
     DEFAULT_GENERATION_TOP_P,
+    DEFAULT_REASONING_EFFORT,
+    REASONING_EFFORT_LEVELS,
+    REASONING_EFFORT_CONFIG,
     DEFAULT_GRADIENT_ACCUMULATION_STEPS,
     DEFAULT_GRADIENT_CHECKPOINTING,
     DEFAULT_INFERENCE_MAX_NEW_TOKENS,
@@ -91,10 +95,11 @@ from .constants import (
 )
 
 
-class GlobalConfig:
-    """全局运行配置。
+class TrainingGlobalConfig:
+    """训练全局配置。
 
-    这里使用类属性，便于模型、数据批处理和测试在同一进程内共享运行参数。
+    用于训练时的全局运行参数，包括 dtype、序列长度等。
+    使用 BF16 混合精度训练以降低显存占用。
     """
 
     # 模型短名，统一用于日志、报告和 checkpoint metadata。
@@ -103,59 +108,111 @@ class GlobalConfig:
     model_name_en = MODEL_NAME_EN
     # 模型中文名称，用于中文 CLI 输出和文档。
     model_name_zh = MODEL_NAME_ZH
-    # chat 模板版本，训练与推理必须保持一致才能正确解释角色边界。
-    chat_template_version = CHAT_TEMPLATE_VERSION
 
     # 训练默认最大序列长度；阶段 recipe 或 CLI 可按 LongRoPE2 训练策略覆盖。
     train_max_sequence_length = 4096
-    # 推理默认最大序列长度；当前按 32K 设置，避免默认 smoke 意外申请 64K 缓存。
-    inference_max_sequence_length = 65536 // 2
     # 训练 RoPE cache 默认覆盖训练最大长度。
     train_rope_cache_max_sequence_length = train_max_sequence_length
-    # 推理 RoPE cache 默认覆盖推理最大长度。
-    inference_rope_cache_max_sequence_length = inference_max_sequence_length
 
-    # 模型参数默认 dtype；训练入口可以按配置切换到 bf16/fp16。
-    parameter_dtype = torch.float32
-    # autocast 默认 dtype；CUDA 下训练/评测入口会读取该值。
+    # 模型参数默认 dtype；训练时使用 BF16 降低显存（混合精度训练）。
+    parameter_dtype = torch.bfloat16
+    # autocast 默认 dtype；CUDA 下训练/评测使用 BF16 混合精度。
     autocast_dtype = torch.bfloat16
     # batch padding 对齐粒度，便于 tensor core 和 packing 后张量形状稳定。
     pad_to_multiple_of = 8
     # 流式数据集 shuffle 缓冲区大小，控制随机性与内存占用的折中。
     dataset_shuffle_buffer_size = 2048
-    # CUDA 可见设备由启动进程的环境变量决定，导入配置模块时不得覆盖外部选择。
     # 当前进程默认 torch device，由 CUDA 可用性自动决定。
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+
+class InferenceGlobalConfig:
+    """推理全局配置。
+
+    用于推理时的全局运行参数，包括 dtype、序列长度等。
+    推理时使用 FP16 以获得更好的性能和显存占用。
+    """
+
+    # 模型短名，统一用于日志、报告和 checkpoint metadata。
+    model_abbr = MODEL_ABBR
+    # 模型英文名称，用于英文报告或跨语言产物描述。
+    model_name_en = MODEL_NAME_EN
+    # 模型中文名称，用于中文 CLI 输出和文档。
+    model_name_zh = MODEL_NAME_ZH
+
+    # 推理默认最大序列长度；当前按 32K 设置，避免默认 smoke 意外申请 64K 缓存。
+    inference_max_sequence_length = 65536 // 2
+    # 推理 RoPE cache 默认覆盖推理最大长度。
+    inference_rope_cache_max_sequence_length = inference_max_sequence_length
+
+    # 模型参数默认 dtype；推理时使用 FP16（量化权重加载后的 dtype）。
+    parameter_dtype = torch.float16
+    # autocast 默认 dtype；推理时使用 FP16 加速。
+    autocast_dtype = torch.float16
+    # batch padding 对齐粒度，便于 tensor core 和 packing 后张量形状稳定。
+    pad_to_multiple_of = 8
+    # 当前进程默认 torch device，由 CUDA 可用性自动决定。
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+
+# 向后兼容：默认使用训练配置
+GlobalConfig = TrainingGlobalConfig
 
 
 @dataclass
 class GenerationConfig:
     """文本生成采样配置；v2 推理入口接入前保持为轻量数据结构。"""
 
+    # ========== 推理努力等级（推荐使用）==========
+    # 推理努力等级：控制模型内部推理的深度和广度
+    # 选项：low（快速）、medium（平衡）、high（深度）、max（最大努力）
+    reasoning_effort: str = DEFAULT_REASONING_EFFORT
+
+    # ========== 采样参数（由 reasoning_effort 自动设置，不推荐手动覆盖）==========
     # 是否使用随机采样；False 时推理入口走 argmax 贪心解码。
     do_sample: bool = DEFAULT_GENERATION_DO_SAMPLE
     # 采样温度；值越低输出越保守，值越高随机性越强。
     temperature: float = DEFAULT_GENERATION_TEMPERATURE
-    # top-k 候选数量；0 或负数在推理逻辑中通常表示不启用 top-k。
+    # top-k 候选数量（0 表示保留所有候选）。
     top_k: int = DEFAULT_GENERATION_TOP_K
-    # top-p nucleus 累计概率阈值。
+    # top-p nucleus 累计概率阈值（1 表示保留全部概率质量）。
     top_p: float = DEFAULT_GENERATION_TOP_P
-    # 兼容旧接口的最大总长度字段。
+
+    # ========== 思考控制（由 reasoning_effort 自动设置）==========
+    # thinking 可见性；visible 返回思考链，hidden 只返回最终回答。
+    thinking_visibility: str = "hidden"
+    # thinking=on/auto 时最多生成的思考 token 数。
+    max_thinking_tokens: int = 512
+
+    # ========== 其他配置 ==========
+    # 回答阶段最多追加的 token 数，不包括提示词和独立的思考预算。
     max_length: int = DEFAULT_GENERATION_MAX_LENGTH
     # 重复惩罚系数；大于 1 时会降低近期已出现 token 的概率。
     repetition_penalty: float = DEFAULT_GENERATION_REPETITION_PENALTY
     # 重复惩罚窗口大小，限制只扫描最近 token 以控制长上下文成本。
     repetition_window_size: int | None = DEFAULT_GENERATION_REPETITION_WINDOW_SIZE
-    # 原生 thinking 模式；off 强制不生成 thinking，on 生成 thinking+answer，auto 交给策略解析。
-    thinking_mode: str = "off"
-    # thinking 可见性；visible 返回思考链，hidden 只返回最终回答。
-    thinking_visibility: str = "hidden"
-    # thinking=on/auto 时最多生成的思考 token 数。
-    max_thinking_tokens: int = 128
+    # 原生 thinking 模式（内部使用，不推荐直接设置）；off/on/auto 交由 reasoning_effort 控制。
+    thinking_mode: str = "auto"
     # 输出格式：text 为普通文本，json 启用 JSON 语法约束，tool_call 启用工具调用结构解析。
     output_format: str = "text"
     # 工具调用策略：none 不解析工具调用，auto/required 解析模型输出中的 tool_calls。
     tool_choice: str = "none"
+
+    def __post_init__(self):
+        """应用 reasoning_effort 设置到内部参数。"""
+        if self.reasoning_effort not in REASONING_EFFORT_LEVELS:
+            raise ValueError(
+                f"不支持的 reasoning_effort: {self.reasoning_effort}。"
+                f"可选值: {REASONING_EFFORT_LEVELS}"
+            )
+
+        # 根据 reasoning_effort 自动设置内部参数
+        effort_config = REASONING_EFFORT_CONFIG[self.reasoning_effort]
+        self.max_thinking_tokens = effort_config["max_thinking_tokens"]
+        self.thinking_mode = effort_config["thinking_mode"]
+        self.temperature = effort_config["temperature"]
+        self.top_p = effort_config["top_p"]
+        self.top_k = effort_config["top_k"]
 
 
 @dataclass(frozen=True)
@@ -165,6 +222,8 @@ class BaseTrainingRecipeConfig:
     训练入口以这个配置为主，CLI/测试注入参数只覆盖明确传入的字段。
     """
 
+    # 训练策略独立于模型结构和推理配置，由阶段 recipe 传入训练循环。
+    optimization_config: TrainingOptimizationConfig = field(default_factory=TrainingOptimizationConfig)
     # 当前训练阶段名，会写入 trainer_state 和 checkpoint metadata。
     training_stage: str = DEFAULT_TRAINING_STAGE
     # 构造 ModelConfig 时使用的运行 profile。
@@ -195,7 +254,7 @@ class BaseTrainingRecipeConfig:
     gradient_accumulation_steps: int = DEFAULT_GRADIENT_ACCUMULATION_STEPS
     # 梯度裁剪阈值；0/None 通常表示不裁剪。
     max_grad_norm: float = DEFAULT_MAX_GRAD_NORM
-    # LM loss 分块 token 数；256 为显存安全默认，显存充足时可调大减少 kernel 数。
+    # 主头和辅助词表头每次投影的监督位置数上限。
     lm_loss_chunk_tokens: int = DEFAULT_LM_LOSS_CHUNK_TOKENS
     # warmup 占总训练步数比例。
     warmup_ratio: float = DEFAULT_WARMUP_RATIO
@@ -261,8 +320,6 @@ class BaseTrainingRecipeConfig:
     train_max_sequence_length: int | None = None
     # 训练 RoPE cache 最大长度覆盖项。
     train_rope_cache_max_sequence_length: int | None = None
-    # 推理 RoPE cache 最大长度覆盖项，会写入保存的配置快照。
-    inference_rope_cache_max_sequence_length: int | None = None
     # LongRoPE2 原始窗口长度覆盖项。
     longrope2_original_window: int | None = None
     # LongRoPE2 目标窗口长度覆盖项。
@@ -282,6 +339,8 @@ class BaseTrainingRecipeConfig:
 
     def __post_init__(self):
         """校验 recipe 的工程边界，避免 CLI 覆盖项生成不可续训的配置。"""
+        if not isinstance(self.optimization_config, TrainingOptimizationConfig):
+            raise TypeError("optimization_config 必须是 TrainingOptimizationConfig。")
         if self.target_total_epochs <= 0:
             raise ValueError("target_total_epochs 必须为正整数。")
         if self.max_steps is not None and self.max_steps <= 0:

@@ -2,22 +2,8 @@
 
 from __future__ import annotations
 
-import inspect
-
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
-
-
-def _supports_sdpa_gqa():
-    """检测当前 PyTorch SDPA 是否原生支持 GQA。"""
-    try:
-        return "enable_gqa" in inspect.signature(F.scaled_dot_product_attention).parameters
-    except (TypeError, ValueError):
-        return False
-
-
-SDPA_SUPPORTS_GQA = _supports_sdpa_gqa()
 
 
 class RMSNorm(nn.Module):

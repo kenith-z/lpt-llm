@@ -10,6 +10,7 @@ import torch.nn.functional as F
 
 from lpt_config import LongContextEvalConfig, count_retnet_assist_enabled_layers
 from lpt_config.profiles import LPT_V2_ASSIST_PROFILE, LPT_V2_PAGED_KV_PROFILE, build_lpt_v2_profile_config
+from lpt_inference.request import prefill
 from lpt_model import LPTV2, load_lpt_v2_checkpoint
 
 from .utils import (
@@ -86,12 +87,9 @@ def _resolve_needle_index(sequence_length, needle_depth):
 
 def _release_model_request_state(model, request_id):
     """释放一次评测写入的 request-bound 状态，避免 suite 循环时累积显存。"""
-    if hasattr(model, "reset_request_state"):
-        model.reset_request_state(request_id=request_id)
-    if hasattr(model, "release_retnet_assist_state"):
-        model.release_retnet_assist_state(request_id=request_id, reason="eval_finished")
-    if hasattr(model, "release_xlstm_memory_state"):
-        model.release_xlstm_memory_state(request_id=request_id, reason="eval_finished")
+    model.reset_request_state(request_id=request_id)
+    model.release_retnet_assist_state(request_id=request_id, reason="eval_finished")
+    model.release_xlstm_memory_state(request_id=request_id, reason="eval_finished")
 
 
 def _build_probe_inputs(*, vocabulary_size, sequence_length, attention_window_size, needle_depth, device):
@@ -128,21 +126,24 @@ def _build_probe_inputs(*, vocabulary_size, sequence_length, attention_window_si
 def _run_model_probe(model, *, input_ids, code_math_ids, format_ids, needle_token_id, request_id):
     """对单个模型执行一次长上下文代理评测。"""
     _release_model_request_state(model, request_id)
+    model.inference_rope_cache_max_sequence_length = max(
+        model.inference_rope_cache_max_sequence_length, input_ids.size(1), code_math_ids.size(1), format_ids.size(1),
+    )
     try:
         with torch.no_grad():
-            logits, states = model.prefill(input_ids, request_id=request_id)
+            logits, states = prefill(model, input_ids, request_id=request_id)
             loss, ppl = next_token_loss(logits, input_ids)
             # 代理项不写入 KV cache，避免它们干扰主长上下文 request 的状态观察。
-            code_logits, _ = model(
+            code_logits = model(
                 code_math_ids,
                 request_id=f"{request_id}-code",
                 use_kv_cache=False,
-            )
-            format_logits, _ = model(
+            )["logits"]
+            format_logits = model(
                 format_ids,
                 request_id=f"{request_id}-format",
                 use_kv_cache=False,
-            )
+            )["logits"]
             code_loss, _ = next_token_loss(code_logits, code_math_ids)
             format_loss, _ = next_token_loss(format_logits, format_ids)
     finally:
@@ -264,7 +265,6 @@ def _checkpoint_training_metadata(checkpoint):
             "tokenizer_path": tokenizer_metadata.get("tokenizer_path"),
             "tokenizer_config_sha256": tokenizer_metadata.get("tokenizer_config_sha256"),
             "vocab_size": tokenizer_metadata.get("vocab_size"),
-            "chat_template_version": tokenizer_metadata.get("chat_template_version"),
         },
     }
 
@@ -316,13 +316,6 @@ def run_lpt_v2_long_context_admission_for_model(
     if sequence_length <= attention_window_size:
         raise ValueError("sequence_length 必须大于 attention_window_size，才能验证窗口外信息。")
 
-    from lpt_config import GlobalConfig
-
-    GlobalConfig.inference_rope_cache_max_sequence_length = max(
-        int(GlobalConfig.inference_rope_cache_max_sequence_length),
-        int(sequence_length),
-    )
-    # 长上下文评测可能临时超过默认推理 RoPE cache，上调全局上限但不写回 checkpoint。
     input_ids, code_math_ids, format_ids, needle_token_id, needle_index = _build_probe_inputs(
         vocabulary_size=vocabulary_size,
         sequence_length=sequence_length,
@@ -407,8 +400,6 @@ def run_lpt_v2_long_context_admission_for_model(
             "retnet_parameter_sharing": config.retnet_parameter_sharing,
             "retnet_state_sharing": config.retnet_state_sharing,
             "retnet_sharing_group_size": int(config.retnet_sharing_group_size),
-            "retnet_adapter_target": list(config.retnet_adapter_target),
-            "retnet_k_adapter_enabled": bool(config.retnet_k_adapter_enabled),
             "retnet_context_adapter_enabled": bool(config.retnet_context_adapter_enabled),
         },
         "quality_decision": {
@@ -459,12 +450,6 @@ def run_lpt_v2_long_context_admission(
     if sequence_length <= attention_window_size:
         raise ValueError("sequence_length 必须大于 attention_window_size，才能验证窗口外信息。")
 
-    from lpt_config import GlobalConfig
-
-    GlobalConfig.inference_rope_cache_max_sequence_length = max(
-        int(GlobalConfig.inference_rope_cache_max_sequence_length),
-        int(sequence_length),
-    )
 
     common_overrides = {
         "attention_window_size": int(attention_window_size),
@@ -538,7 +523,7 @@ def run_lpt_v2_long_context_admission(
                 1,
                 assist_config.num_heads,
                 1,
-                assist_config.head_dim,
+                q_adapter.qk_rope_head_dim,
                 device=target_device,
                 dtype=target_dtype,
             )
@@ -622,8 +607,6 @@ def run_lpt_v2_long_context_admission(
             "retnet_parameter_sharing": assist_config.retnet_parameter_sharing,
             "retnet_state_sharing": assist_config.retnet_state_sharing,
             "retnet_sharing_group_size": int(assist_config.retnet_sharing_group_size),
-            "retnet_adapter_target": list(assist_config.retnet_adapter_target),
-            "retnet_k_adapter_enabled": bool(assist_config.retnet_k_adapter_enabled),
             "retnet_context_adapter_enabled": bool(assist_config.retnet_context_adapter_enabled),
             "mechanism_ready": mechanism_ready,
         },

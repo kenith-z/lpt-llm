@@ -33,19 +33,11 @@ import tempfile
 import time
 from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
-try:
-    import numpy as np
-except ImportError as exc:  # pragma: no cover - 依赖缺失时给出明确提示
-    np = None
-    _NUMPY_IMPORT_ERROR = exc
-else:
-    _NUMPY_IMPORT_ERROR = None
+import numpy as np
 
 from .schema import normalize_dataset_record
 
 
-TOKEN_CACHE_FORMAT = "lpt_token_cache"
-TOKEN_CACHE_SCHEMA_VERSION = 1
 DEFAULT_JSONL_CHUNK_BYTES = 32 * 1024 * 1024
 DEFAULT_CACHE_SHARD_RECORDS = 100_000
 DEFAULT_CACHE_SHARD_TOKENS = 16_000_000
@@ -119,15 +111,6 @@ class _CacheShardInfo:
     tokens: int
     min_length: int
     max_length: int
-
-
-def _require_numpy():
-    """延迟检查 numpy，保证只使用 JSONL reader 时仍可轻量导入。"""
-    if np is None:  # pragma: no cover - 仅在环境没有 numpy 时执行
-        raise RuntimeError(
-            "离线 token cache 需要 numpy；请安装 requirements.txt 中的 numpy。"
-        ) from _NUMPY_IMPORT_ERROR
-    return np
 
 
 def _normalise_paths(paths: str | os.PathLike[str] | Iterable[str | os.PathLike[str]]) -> tuple[Path, ...]:
@@ -778,12 +761,19 @@ def tokenizer_fingerprint(tokenizer: Any, encode_fn: Callable | None) -> dict[st
             "eos_token_id": getattr(tokenizer, "eos_token_id", None),
             "pad_token_id": getattr(tokenizer, "pad_token_id", None),
         }
+        get_vocab = getattr(tokenizer, "get_vocab", None)
+        if callable(get_vocab):
+            vocabulary = json.dumps(get_vocab(), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            identity["vocab_sha256"] = hashlib.sha256(vocabulary.encode("utf-8")).hexdigest()
+        backend = getattr(tokenizer, "backend_tokenizer", None)
+        if backend is not None and callable(getattr(backend, "to_str", None)):
+            config = json.loads(backend.to_str())
+            behavior = {key: value for key, value in config.items() if key != "version"}
+            serialized = json.dumps(behavior, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            identity["backend_sha256"] = hashlib.sha256(serialized.encode("utf-8")).hexdigest()
     payload = json.dumps(identity, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     identity["sha256"] = hashlib.sha256(payload.encode("utf-8")).hexdigest()
     return identity
-
-
-_tokenizer_fingerprint = tokenizer_fingerprint
 
 
 def _write_cache_shard(
@@ -792,7 +782,6 @@ def _write_cache_shard(
     records: Sequence[TokenizedCacheRecord],
 ) -> _CacheShardInfo:
     """写入一个 ragged token 分片。"""
-    _require_numpy()
     target = shard_dir / shard_name
     target.mkdir(parents=True, exist_ok=False)
     flat: list[int] = []
@@ -851,7 +840,6 @@ def build_token_cache(
     仅处理 text 数据时也可以传 HuggingFace tokenizer。默认不改写已有目录，需
     显式 ``overwrite=True`` 才会替换旧 cache。
     """
-    _require_numpy()
     if (tokenizer is None) == (encode_fn is None):
         raise ValueError("tokenizer 与 encode_fn 必须且只能提供一个。")
     if int(min_tokens) < 0:
@@ -1007,8 +995,6 @@ def build_token_cache(
         }
 
         manifest = {
-            "format": TOKEN_CACHE_FORMAT,
-            "schema_version": TOKEN_CACHE_SCHEMA_VERSION,
             "created_at": datetime.now(timezone.utc).isoformat(),
             "token_dtype": "uint32",
             "max_sequence_length": None if max_sequence_length is None else int(max_sequence_length),
@@ -1017,7 +1003,7 @@ def build_token_cache(
             "total_records": int(total_records),
             "total_tokens": int(total_tokens),
             "source_files": [_file_fingerprint(path) for path in normalised_paths],
-            "tokenizer": _tokenizer_fingerprint(tokenizer, encode_fn),
+            "tokenizer": tokenizer_fingerprint(tokenizer, encode_fn),
             "shards": [asdict(info) for info in shard_infos],
             "extra_metadata": extra,
         }
@@ -1155,22 +1141,33 @@ def _iter_ordered_cache_worker_results(
 class TokenCache:
     """只读 ragged token cache；token 数组通过 mmap 延迟加载。"""
 
+    shard_files = ("tokens.npy", "offsets.npy", "lengths.npy", "records.jsonl")
+
     def __init__(self, cache_dir: str | os.PathLike[str]):
-        _require_numpy()
         self.cache_dir = Path(cache_dir).expanduser().resolve()
         manifest_path = self.cache_dir / "manifest.json"
         if not manifest_path.is_file():
             raise FileNotFoundError(f"不是有效 token cache：{manifest_path}")
         with manifest_path.open("r", encoding="utf-8") as handle:
             self.manifest = json.load(handle)
-        if self.manifest.get("format") != TOKEN_CACHE_FORMAT:
-            raise ValueError(f"不支持的 token cache 格式：{self.manifest.get('format')!r}")
-        if int(self.manifest.get("schema_version", -1)) != TOKEN_CACHE_SCHEMA_VERSION:
-            raise ValueError("token cache schema 版本不匹配。")
-        self._shards = tuple(self.manifest.get("shards", ()))
+        self._shards = tuple(self.manifest["shards"])
         self._cumulative = []
         total = 0
+        shards_root = self.cache_dir / "shards"
+        if not shards_root.resolve().is_relative_to(self.cache_dir):
+            raise ValueError("token cache 分片根目录必须位于缓存目录内。")
+        shards_root = shards_root.resolve()
         for shard in self._shards:
+            name = shard["name"]
+            root = (shards_root / name).resolve()
+            if not name or Path(name).name != name or root.parent != shards_root:
+                raise ValueError(f"token cache 分片路径无效：{name}")
+            for filename in self.shard_files:
+                shard_file = root / filename
+                if not shard_file.resolve().is_relative_to(root):
+                    raise ValueError(f"token cache 分片文件路径越界：{shard_file}")
+                if not shard_file.is_file():
+                    raise ValueError(f"token cache 分片缺少训练数据：{root / filename}")
             records = int(shard["records"])
             if records <= 0:
                 raise ValueError("token cache 分片 records 必须为正数。")
@@ -1417,8 +1414,6 @@ __all__ = [
     "JSONLReaderPool",
     "ParsedJSONLRecord",
     "RecordMetadata",
-    "TOKEN_CACHE_FORMAT",
-    "TOKEN_CACHE_SCHEMA_VERSION",
     "TokenCache",
     "TokenizedCacheRecord",
     "build_token_cache",

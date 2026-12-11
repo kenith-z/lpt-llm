@@ -6,7 +6,6 @@ from argparse import ArgumentParser
 from pathlib import Path
 
 from lpt_config import ChatSFTTrainingConfig
-from lpt_config.constants import DEFAULT_OPTIMIZER_TYPE, DEFAULT_GRADIENT_CHECKPOINTING
 from lpt_inference import display_model_parameter_summary
 from lpt_training import TrainingRunConfig, resolve_latest_training_checkpoint, train
 
@@ -60,31 +59,32 @@ def resolve_text_pretrain_initial_checkpoint():
     )
 
 
-def load_chat_sft_model_for_inference(execution_config=None, *, device="auto", dtype="auto"):
+def load_chat_sft_model_for_inference(execution_config=None, *, device="auto", dtype="auto", inference_config=None):
     """加载 chat_sft 模型用于推理。"""
+    from lpt_inference import load_model_for_inference
+
     tokenizer = build_local_tokenizer()
     checkpoint_path = find_existing_model_checkpoint(
         resolve_chat_sft_inference_weight_path().with_name("model_checkpoint.pt"),
         resolve_chat_sft_checkpoint_root(),
     )
     if checkpoint_path is not None:
-        model = load_checkpoint_model(checkpoint_path, device=device, dtype=dtype, strict=True)
+        model = load_model_for_inference(checkpoint_path, device=device, dtype=dtype, inference_config=inference_config)
     else:
         raise FileNotFoundError("未找到 chat_sft 推理 checkpoint，请先运行 main-sft.py。")
     from .common import apply_execution_plan_for_inference
 
     model = apply_execution_plan_for_inference(model, execution_config)
+    model.eval()
     return model, tokenizer
 
 
-def _load_or_initialize_model(args, tokenizer):
+def _load_or_initialize_model(args, tokenizer, resume_checkpoint, initial_checkpoint):
     """优先 resume chat_sft，其次加载 text_pretrain，最后随机初始化。"""
-    resume_checkpoint = None if args.no_resume else resolve_chat_sft_resume_checkpoint()
     if resume_checkpoint is not None:
         checkpoint_file = resume_checkpoint / "model.pt"
         return load_checkpoint_model(checkpoint_file, device=args.device, dtype=args.dtype, strict=True), resume_checkpoint
 
-    initial_checkpoint = resolve_text_pretrain_initial_checkpoint()
     if initial_checkpoint is not None:
         # SFT 阶段以 text_pretrain 产物为默认初始化，符合三阶段主线。
         return load_checkpoint_model(initial_checkpoint, device=args.device, dtype=args.dtype, strict=True), None
@@ -119,15 +119,18 @@ def train_chat_sft_model(
     if token_cache_dir is not None and getattr(dataset, "total_count", None) == 0:
         print("所有 chat SFT 数据集已完成训练且缓存仍有效，跳过本次训练。")
         return None, tokenizer, None
-    eval_dataset = load_eval_dataset(eval_manifest_path, expected_types={"chat"})
-    model, resume_checkpoint = _load_or_initialize_model(args, tokenizer)
+    eval_dataset = load_eval_dataset(eval_manifest_path, expected_types={"chat"}) if args.eval_interval else None
+    initial_checkpoint = resolve_text_pretrain_initial_checkpoint()
+    model, resume_checkpoint = _load_or_initialize_model(args, tokenizer, resume_for_data, initial_checkpoint)
     display_model_parameter_summary(model)
-    print(f"tokenizer={build_tokenizer_metadata(tokenizer)}")
+    tokenizer_metadata = build_tokenizer_metadata(tokenizer)
+    print(f"tokenizer={tokenizer_metadata}")
     trainer_state = train(
         model,
         tokenizer,
         dataset,
         config=TrainingRunConfig(
+            optimization_config=args.optimization_config,
             training_stage="chat_sft",
             artifact_dir=CHAT_SFT_ARTIFACT_DIR,
             checkpoint_dir=resolve_chat_sft_checkpoint_root(),
@@ -137,8 +140,8 @@ def train_chat_sft_model(
             max_steps=args.max_steps,
             learning_rate=args.learning_rate,
             weight_decay=args.weight_decay,
-            optimizer_type=getattr(args, "optimizer_type", DEFAULT_OPTIMIZER_TYPE),
-            gradient_checkpointing=getattr(args, "gradient_checkpointing", DEFAULT_GRADIENT_CHECKPOINTING),
+            optimizer_type=args.optimizer_type,
+            gradient_checkpointing=args.gradient_checkpointing,
             gradient_accumulation_steps=args.gradient_accumulation_steps,
             max_grad_norm=args.max_grad_norm,
             lm_loss_chunk_tokens=args.lm_loss_chunk_tokens,
@@ -172,12 +175,12 @@ def train_chat_sft_model(
             seed=args.seed,
             deterministic_algorithms=args.deterministic_algorithms,
             resume_checkpoint=resume_checkpoint,
-            initial_checkpoint=resolve_text_pretrain_initial_checkpoint(),
+            initial_checkpoint=initial_checkpoint,
             source_manifest=manifest_path,
             eval_manifest=eval_manifest_path,
             longrope2_window_lengths=args.longrope2_window_lengths,
             longrope2_window_weights=args.longrope2_window_weights,
-            tokenizer_metadata=build_tokenizer_metadata(tokenizer),
+            tokenizer_metadata=tokenizer_metadata,
             run_id=args.run_id,
             tensorboard_enabled=not args.no_tensorboard,
         ),

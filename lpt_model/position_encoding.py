@@ -20,7 +20,6 @@ import torch.nn as nn
 
 from lpt_config import (
     LONGROPE2_DYNAMIC_EMBEDDING_MODE,
-    LONGROPE2_EMBEDDING_MODES,
     LONGROPE2_MIXED_EMBEDDING_MODE,
     LONGROPE2_STATIC_EMBEDDING_MODE,
 )
@@ -38,31 +37,16 @@ def _rotate_half(x):
     return torch.cat((-x2, x1), dim=-1)
 
 
-def _resolve_target_factor(original_max_len, target_length):
-    """把目标上下文长度转换成 LongRoPE2 需要的缩放因子。"""
-    if target_length is None:
-        raise ValueError("LongRoPE2 需要显式提供 longrope2_target_length。")
-    return max(float(target_length) / float(original_max_len), 1.0)
-
-
 def _normalize_long_factors(head_dim, original_max_len, target_length, long_factors):
     """把标量、None 或向量形式的 long_factors 统一成逐维列表。"""
-    factor = _resolve_target_factor(original_max_len=original_max_len, target_length=target_length)
     rotary_dims = head_dim // 2
 
     if long_factors is None:
-        return [factor] * rotary_dims
+        return [max(target_length / original_max_len, 1.0)] * rotary_dims
     if isinstance(long_factors, (int, float)):
         return [float(long_factors)] * rotary_dims
 
-    normalized_factors = list(long_factors)
-    if len(normalized_factors) != rotary_dims:
-        raise ValueError(
-            f"longrope2_long_factors 数量 ({len(normalized_factors)}) 必须等于 head_dim/2 ({rotary_dims})。"
-        )
-    if any(factor_value <= 0 for factor_value in normalized_factors):
-        raise ValueError("longrope2_long_factors 必须全部大于 0。")
-    return normalized_factors
+    return list(long_factors)
 
 
 class LongRoPE2RotaryPositionEncoding(nn.Module):
@@ -80,18 +64,17 @@ class LongRoPE2RotaryPositionEncoding(nn.Module):
         mscale_factors=None,
         embedding_mode=LONGROPE2_MIXED_EMBEDDING_MODE,
         mixed_original_window=None,
+        beta_fast=32.0,
+        beta_slow=1.0,
+        yarn_attention_factor=None,
     ):
         super().__init__()
         self.original_max_len = original_max_len
         self.target_length = target_length
         self.embedding_mode = str(embedding_mode)
-        if self.embedding_mode not in LONGROPE2_EMBEDDING_MODES:
-            raise ValueError(f"未支持的 LongRoPE2 embedding 模式: {self.embedding_mode}")
         if mixed_original_window is None:
             mixed_original_window = original_max_len
         self.mixed_original_window = int(mixed_original_window)
-        if self.mixed_original_window < 0:
-            raise ValueError("mixed_original_window 不能为负数。")
         self.rescale_factors = _normalize_long_factors(
             head_dim=head_dim,
             original_max_len=original_max_len,
@@ -108,6 +91,9 @@ class LongRoPE2RotaryPositionEncoding(nn.Module):
             base=base,
             magnitude_scaling_policy="1.0",
             model_type="LPT",
+            beta_fast=beta_fast,
+            beta_slow=beta_slow,
+            yarn_attention_factor=yarn_attention_factor,
         )
         self.long_embedding = LongRoPEScaledRotaryEmbedding(
             dim=head_dim,
@@ -118,6 +104,9 @@ class LongRoPE2RotaryPositionEncoding(nn.Module):
             magnitude_scaling_policy=magnitude_scaling_policy,
             model_type="LPT",
             mscale_factors=mscale_factors,
+            beta_fast=beta_fast,
+            beta_slow=beta_slow,
+            yarn_attention_factor=yarn_attention_factor,
         )
         self.dynamic_embedding = DynamicLongRoPEScaledRotaryEmbedding(
             dim=head_dim,
@@ -128,6 +117,9 @@ class LongRoPE2RotaryPositionEncoding(nn.Module):
             magnitude_scaling_policy=magnitude_scaling_policy,
             model_type="LPT",
             mscale_factors=mscale_factors,
+            beta_fast=beta_fast,
+            beta_slow=beta_slow,
+            yarn_attention_factor=yarn_attention_factor,
         )
 
         self.max_seq_len = max_seq_len
@@ -135,24 +127,8 @@ class LongRoPE2RotaryPositionEncoding(nn.Module):
     def should_use_rescaled_rope(self, position_ids=None, sequence_length=None):
         """判断当前位置是否已经越过原始窗口，需要使用 rescaled RoPE。"""
         if sequence_length is None:
-            if position_ids is None:
-                raise ValueError("position_ids 和 sequence_length 不能同时为空。")
             sequence_length = position_ids.max().item() + 1
         return sequence_length > self.original_max_len
-
-    @staticmethod
-    def build_mode_tensor(is_rescaled, device):
-        """构造给 layer_state 记录的模式标记。"""
-        return torch.tensor([1 if is_rescaled else 0], dtype=torch.uint8, device=device)
-
-    @staticmethod
-    def validate_attention_state_mode(rope_mode, is_rescaled):
-        """检查历史 layer_state 是否仍与当前 RoPE 模式一致。"""
-        if rope_mode is None:
-            return
-        state_is_rescaled = bool(rope_mode.item())
-        if state_is_rescaled != is_rescaled:
-            raise ValueError("LongRoPE2 跨越原始上下文阈值后需要重建 layer_states。")
 
     def _forward_cos_sin(self, embedding, q, position_ids, sequence_length=None):
         """调用底层 LongRoPE 组件，取出 cos/sin 缓存。"""
@@ -205,17 +181,11 @@ class LongRoPE2RotaryPositionEncoding(nn.Module):
         )
 
     def _lookup_cos_sin(self, q, position_ids, sequence_length=None):
-        """统一处理短窗、长窗和缓存上限检查。"""
+        """按调用方提供的有效长度选择短窗或长窗。"""
         if sequence_length is None:
             sequence_length = int(position_ids.max().item()) + 1
         else:
             sequence_length = int(sequence_length)
-        if sequence_length > self.max_seq_len:
-            raise ValueError(
-                f"位置索引超出了 LongRoPE2 缓存上限 ({self.max_seq_len})，"
-                "请增大当前运行场景的 RoPE 缓存上限。"
-            )
-
         if self.should_use_rescaled_rope(sequence_length=sequence_length):
             cos, sin = self._lookup_rescaled_cos_sin(
                 q,
@@ -280,20 +250,19 @@ def build_rotary_position_encoding(config, max_seq_len, *, embedding_mode=None):
     # 这里不直接读取全局默认值，而是以 checkpoint / config 中的显式字段为准，
     # 这样训练、推理和评测在切换 LongRoPE2 策略时不会悄悄漂移。
     if embedding_mode is None:
-        embedding_mode = getattr(
-            config,
-            "longrope2_inference_embedding_mode",
-            LONGROPE2_MIXED_EMBEDDING_MODE,
-        )
+        embedding_mode = config.longrope2_inference_embedding_mode
     return LongRoPE2RotaryPositionEncoding(
-        head_dim=config.head_dim,
+        head_dim=config.rotary_head_dim,
         max_seq_len=max_seq_len,
         base=config.rope_base,
         original_max_len=config.original_max_len,
         target_length=config.longrope2_target_length,
-        long_factors=getattr(config, "longrope2_long_factors", None),
-        magnitude_scaling_policy=getattr(config, "longrope2_magnitude_scaling_policy", "su"),
-        mscale_factors=getattr(config, "longrope2_mscale_factors", None),
+        long_factors=config.longrope2_long_factors,
+        magnitude_scaling_policy=config.longrope2_magnitude_scaling_policy,
+        mscale_factors=config.longrope2_mscale_factors,
         embedding_mode=embedding_mode,
-        mixed_original_window=getattr(config, "longrope2_mixed_original_window", None),
+        mixed_original_window=config.longrope2_mixed_original_window,
+        beta_fast=config.yarn_beta_fast,
+        beta_slow=config.yarn_beta_slow,
+        yarn_attention_factor=config.yarn_attention_factor,
     )

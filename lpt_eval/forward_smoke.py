@@ -80,8 +80,6 @@ class ForwardSmokeReport:
             f"| retnet_state_sharing | `{metrics['retnet_state_sharing']}` |",
             f"| retnet_sharing_group_size | {metrics['retnet_sharing_group_size']} |",
             f"| retnet_assist_mode | `{metrics['retnet_assist_mode']}` |",
-            f"| retnet_adapter_target | `{metrics['retnet_adapter_target']}` |",
-            f"| retnet_k_adapter_enabled | {metrics['retnet_k_adapter_enabled']} |",
             f"| retnet_context_adapter_enabled | {metrics['retnet_context_adapter_enabled']} |",
             f"| retnet_q_adapter_delta_norm_mean | {metrics['retnet_q_adapter_delta_norm_mean']:.6f} |",
             f"| retnet_k_adapter_delta_norm_mean | {metrics['retnet_k_adapter_delta_norm_mean']:.6f} |",
@@ -178,12 +176,14 @@ def run_lpt_v2_forward_smoke_report(
 
     with torch.inference_mode():
         # 只读 smoke 不更新 optimizer；use_kv_cache 可覆盖训练/推理两种前向边界。
-        logits, layer_states = model(
+        outputs = model(
             input_ids,
             rope_cache_scope="inference",
             request_id="forward-smoke",
             use_kv_cache=bool(use_kv_cache),
         )
+        logits = outputs["logits"]
+        layer_states = outputs["layer_states"]
         loss, ppl = next_token_loss(logits, input_ids)
 
     attention_count, retnet_count, retnet_layer_count, xlstm_count = _count_layer_states(layer_states)
@@ -223,8 +223,6 @@ def run_lpt_v2_forward_smoke_report(
         "retnet_state_sharing": model.config.retnet_state_sharing,
         "retnet_sharing_group_size": int(model.config.retnet_sharing_group_size),
         "retnet_assist_mode": model.config.retnet_assist_mode,
-        "retnet_adapter_target": list(model.config.retnet_adapter_target),
-        "retnet_k_adapter_enabled": bool(model.config.retnet_k_adapter_enabled),
         "retnet_context_adapter_enabled": bool(model.config.retnet_context_adapter_enabled),
         "retnet_context_adapter_alpha": float(model.config.retnet_context_adapter_alpha),
         **retnet_metrics,

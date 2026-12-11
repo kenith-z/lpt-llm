@@ -3,10 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import importlib.util
-import sys
-
-import torch
 
 from lpt_config import (
     AUTO_ATTENTION_BACKEND_POLICY,
@@ -134,8 +130,6 @@ class AttentionBackendDecision:
 
 def normalize_dtype_name(dtype):
     """统一 dtype 名称，便于配置、日志和测试比较。"""
-    if isinstance(dtype, torch.dtype):
-        return str(dtype).removeprefix("torch.")
     return str(dtype).removeprefix("torch.")
 
 
@@ -149,16 +143,6 @@ def normalize_platform_name(platform):
     if platform_text.startswith("darwin") or platform_text.startswith("mac"):
         return "darwin"
     return platform_text
-
-
-def _sdpa_supports_gqa():
-    """探测当前 PyTorch SDPA 是否支持 enable_gqa 参数。"""
-    try:
-        import inspect
-
-        return "enable_gqa" in inspect.signature(torch.nn.functional.scaled_dot_product_attention).parameters
-    except (TypeError, ValueError):
-        return False
 
 
 ATTENTION_BACKEND_CAPABILITIES = {
@@ -193,22 +177,12 @@ ATTENTION_BACKEND_CAPABILITIES = {
         decode_kvcache=True,
         paged_kv=False,
         sliding_window=True,
-        gqa=_sdpa_supports_gqa(),
+        gqa=True,
         longrope2=True,
         dtypes=("float32", "float16", "bfloat16"),
         platforms=("linux", "windows", "darwin"),
     ),
 }
-
-
-def detect_available_attention_backends():
-    """轻量探测当前 Python 环境中可导入的 Attention 后端。"""
-    available = {SDPA_ATTENTION_BACKEND}
-    if importlib.util.find_spec("flash_attn_3") is not None:
-        available.add(FLASH_ATTENTION_3_BACKEND)
-    if importlib.util.find_spec("flash_attn") is not None:
-        available.add(FLASH_ATTENTION_2_BACKEND)
-    return tuple(backend for backend in SUPPORTED_ATTENTION_BACKENDS if backend in available)
 
 
 def _normalize_priority(priority):
@@ -220,8 +194,6 @@ def _normalize_priority(priority):
     unknown_backends = sorted(set(normalized_priority) - set(SUPPORTED_ATTENTION_BACKENDS))
     if unknown_backends:
         raise ValueError(f"attention backend priority 包含未知后端: {unknown_backends}")
-    if not normalized_priority:
-        raise ValueError("attention backend priority 不能为空。")
     return normalized_priority
 
 
@@ -246,11 +218,10 @@ def resolve_attention_backend(
         else (normalized_policy,)
     )
     available = set(
-        detect_available_attention_backends()
+        (SDPA_ATTENTION_BACKEND,)
         if available_backends is None
         else tuple(str(backend) for backend in _as_tuple(available_backends))
     )
-    current_platform = normalize_platform_name(platform or sys.platform)
 
     attempts = []
     for backend in candidate_backends:
@@ -261,7 +232,7 @@ def resolve_attention_backend(
         if not capability.supports(
             required_capabilities,
             dtype=dtype,
-            platform=current_platform,
+            platform=platform,
         ):
             # 不满足 sliding_window / longrope2 / dtype / platform 等硬约束时直接跳过，
             # 避免自动选择一个语义不完整但可 import 的后端。

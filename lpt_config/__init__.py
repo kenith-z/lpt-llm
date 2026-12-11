@@ -70,6 +70,8 @@ from .config import (
     ChatSFTTrainingConfig,
     GenerationConfig,
     GlobalConfig,
+    TrainingGlobalConfig,
+    InferenceGlobalConfig,
     InferenceSmokeConfig,
     LongContextEvalConfig,
     MemoryEvalConfig,
@@ -123,6 +125,22 @@ from .model_config import (
     load_model_config_json,
     model_config_snapshot_path,
     normalize_model_config,
+)
+from .training_config import (
+    TrainingOptimizationConfig,
+    TRAINING_OPT_DEV_TINY,
+    TRAINING_OPT_SMALL,
+    TRAINING_OPT_BASE,
+    TRAINING_OPT_LARGE,
+    get_training_optimization_preset,
+)
+from .inference_config import (
+    InferenceOptimizationConfig,
+    INFERENCE_OPT_DEV_TINY,
+    INFERENCE_OPT_SMALL,
+    INFERENCE_OPT_BASE,
+    INFERENCE_OPT_LARGE,
+    get_inference_optimization_preset,
 )
 from .profiles import (
     build_lpt_v2_profile_config,

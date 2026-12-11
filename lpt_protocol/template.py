@@ -4,8 +4,6 @@ from dataclasses import dataclass
 import json
 
 
-DEFAULT_TEMPLATE_VERSION = "lpt-ds-v1"
-
 DS_BOS_TOKEN = "<｜begin▁of▁sentence｜>"
 DS_EOS_TOKEN = "<｜end▁of▁sentence｜>"
 DS_PAD_TOKEN = "<｜▁pad▁｜>"
@@ -65,9 +63,8 @@ VALID_ROLES = frozenset(
 
 @dataclass(frozen=True)
 class TemplateSpec:
-    """单个模板版本的不可变定义。"""
+    """训练和推理共享的对话模板。"""
 
-    version: str
     prefix: str
     role_tokens: dict[str, str]
     eos_token: str
@@ -84,7 +81,6 @@ class RenderedSegment:
 
 
 LPT_DS_TEMPLATE = TemplateSpec(
-    version=DEFAULT_TEMPLATE_VERSION,
     prefix=DS_BOS_TOKEN,
     role_tokens={
         SYSTEM_ROLE: "System: ",
@@ -94,20 +90,6 @@ LPT_DS_TEMPLATE = TemplateSpec(
     },
     eos_token=DS_EOS_TOKEN,
 )
-
-TEMPLATE_REGISTRY = {
-    LPT_DS_TEMPLATE.version: LPT_DS_TEMPLATE,
-}
-
-
-def get_template_spec(template_version=None):
-    """返回指定版本的模板定义。"""
-    resolved_version = DEFAULT_TEMPLATE_VERSION if template_version is None else template_version
-    try:
-        return TEMPLATE_REGISTRY[resolved_version]
-    except KeyError as error:
-        raise ValueError(f"未知模板版本: {resolved_version}") from error
-
 
 def _normalize_content(content, *, label, allow_empty=False):
     """校验内容字段，去除首尾空白。"""
@@ -283,13 +265,13 @@ def _assistant_answer_text(message):
 
 def render_prompt_segments_from_messages(
     messages,
-    template_version=None,
+    *,
     add_generation_prompt=False,
     thinking_mode=THINKING_MODE_OFF,
     include_thinking=False,
 ):
     """把结构化消息渲染为推理 prompt 片段，并保留原生 thinking 控制信息。"""
-    template_spec = get_template_spec(template_version)
+    template_spec = LPT_DS_TEMPLATE
     normalized_messages = validate_messages(messages)
     generation_mode = normalize_thinking_mode(thinking_mode)
 
@@ -351,20 +333,19 @@ def render_prompt_segments_from_messages(
     return rendered_segments
 
 
-def render_prompt_from_messages(messages, template_version=None, add_generation_prompt=False):
+def render_prompt_from_messages(messages, *, add_generation_prompt=False):
     """把结构化消息渲染为推理 prompt。"""
     rendered_segments = render_prompt_segments_from_messages(
         messages,
-        template_version=template_version,
         add_generation_prompt=add_generation_prompt,
         include_thinking=False,
     )
     return "".join(segment.text for segment in rendered_segments)
 
 
-def _render_chat_segments(messages, template_version=None, thinking_mode=THINKING_MODE_AUTO):
+def _render_chat_segments(messages, *, thinking_mode=THINKING_MODE_AUTO):
     """把 chat 样本渲染成带 supervise 标记的训练片段。"""
-    template_spec = get_template_spec(template_version)
+    template_spec = LPT_DS_TEMPLATE
     normalized_messages = validate_messages(messages)
     training_thinking_mode = normalize_thinking_mode(thinking_mode)
     rendered_segments = [RenderedSegment(template_spec.prefix, supervise=False)]
@@ -422,9 +403,9 @@ def _render_chat_segments(messages, template_version=None, thinking_mode=THINKIN
     return rendered_segments
 
 
-def _render_text_segments(text, template_version=None):
+def _render_text_segments(text):
     """把纯文本样本渲染成全监督片段。"""
-    template_spec = get_template_spec(template_version)
+    template_spec = LPT_DS_TEMPLATE
     normalized_text = _normalize_content(text, label="text 样本文本")
     return [
         RenderedSegment(
@@ -442,15 +423,14 @@ def _render_text_segments(text, template_version=None):
     ]
 
 
-def render_training_segments(sample, template_version=None, thinking_mode=THINKING_MODE_AUTO):
+def render_training_segments(sample, *, thinking_mode=THINKING_MODE_AUTO):
     """把结构化样本渲染成训练片段。"""
     sample_type = sample.get("type")
     if sample_type == "chat":
         return _render_chat_segments(
             sample["messages"],
-            template_version=template_version,
             thinking_mode=thinking_mode,
         )
     if sample_type == "text":
-        return _render_text_segments(sample["text"], template_version=template_version)
+        return _render_text_segments(sample["text"])
     raise ValueError(f"不支持的样本类型: {sample_type}")

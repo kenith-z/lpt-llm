@@ -11,7 +11,7 @@ import threading
 
 import torch
 
-from lpt_config import GenerationConfig, GlobalConfig
+from lpt_config import GenerationConfig
 from lpt_protocol import (
     TARGET_CHANNEL_ANSWER,
     TARGET_CHANNEL_THINKING,
@@ -25,6 +25,7 @@ from lpt_protocol import (
     thinking_mode_to_id,
 )
 
+from .sampling import sampling_probabilities
 from .session import InferenceSession
 
 
@@ -233,27 +234,6 @@ def _apply_repetition_penalty(logits, generated_ids, generation_config):
     return logits
 
 
-def _filter_top_k_top_p(logits, generation_config):
-    """按 top-k / top-p 过滤采样分布。"""
-    filtered = logits
-    top_k = int(generation_config.top_k or 0)
-    if top_k > 0 and top_k < filtered.numel():
-        threshold = torch.topk(filtered, top_k).values[-1]
-        filtered = filtered.masked_fill(filtered < threshold, -float("inf"))
-    top_p = float(generation_config.top_p or 1.0)
-    if 0 < top_p < 1.0:
-        sorted_logits, sorted_indices = torch.sort(filtered, descending=True)
-        probs = torch.softmax(sorted_logits, dim=-1)
-        cumulative = torch.cumsum(probs, dim=-1)
-        remove_mask = cumulative > top_p
-        remove_mask[1:] = remove_mask[:-1].clone()
-        remove_mask[0] = False
-        sorted_logits = sorted_logits.masked_fill(remove_mask, -float("inf"))
-        filtered = torch.full_like(filtered, -float("inf"))
-        filtered.scatter_(0, sorted_indices, sorted_logits)
-    return filtered
-
-
 def _mask_to_allowed_tokens(logits, allowed_token_ids):
     """把 logits 限制到允许 token 集合。"""
     if allowed_token_ids is None:
@@ -267,6 +247,12 @@ def _mask_to_allowed_tokens(logits, allowed_token_ids):
     return masked
 
 
+def _generation_sampling_parameters(config):
+    """统一对话路径的温度下限和缺省值；零温度表示显式贪心模式。"""
+    temperature = max(float(config.temperature or 1.0), 1e-5) if config.do_sample else 0.0
+    return temperature, float(config.top_p or 1.0)
+
+
 def _select_next_token(logits, generated_ids, generation_config, *, allowed_token_ids=None):
     """根据采样配置选择下一个 token。"""
     next_logits = logits[-1].float().clone()
@@ -274,18 +260,19 @@ def _select_next_token(logits, generated_ids, generation_config, *, allowed_toke
     next_logits = _mask_to_allowed_tokens(next_logits, allowed_token_ids)
     if not generation_config.do_sample:
         return int(torch.argmax(next_logits).item())
-    temperature = max(float(generation_config.temperature or 1.0), 1e-5)
-    next_logits = _filter_top_k_top_p(next_logits / temperature, generation_config)
-    probabilities = torch.softmax(next_logits, dim=-1)
+    temperature, top_p = _generation_sampling_parameters(generation_config)
+    probabilities = sampling_probabilities(
+        next_logits, temperature, top_p, int(generation_config.top_k or 0),
+    )
     if torch.isnan(probabilities).any() or float(probabilities.sum()) <= 0:
         fallback_logits = _mask_to_allowed_tokens(logits[-1].float().clone(), allowed_token_ids)
         return int(torch.argmax(fallback_logits).item())
     return int(torch.multinomial(probabilities, num_samples=1).item())
 
 
-def _autocast_enabled(device):
+def _autocast_enabled(device, dtype):
     """判断当前设备是否可启用 autocast。"""
-    return device.type == "cuda" and GlobalConfig.autocast_dtype in {
+    return device.type == "cuda" and dtype in {
         torch.float16,
         torch.bfloat16,
     }
@@ -535,18 +522,7 @@ class JsonOutputConstraint:
         self.eos_token_id = eos_token_id
         self.pad_token_id = pad_token_id
         self._decode_cache = {}
-        self._vocab_size = self._infer_vocab_size()
-
-    def _infer_vocab_size(self):
-        if hasattr(self.tokenizer, "__len__"):
-            return int(len(self.tokenizer))
-        vocab = getattr(self.tokenizer, "vocab", None)
-        if isinstance(vocab, dict):
-            return max(int(value) for value in vocab.values()) + 1
-        token_to_id = getattr(self.tokenizer, "token_to_id", None)
-        if isinstance(token_to_id, dict):
-            return max(int(value) for value in token_to_id.values()) + 1
-        raise ValueError("JSON 约束解码需要 tokenizer 支持 __len__ 或 vocab/token_to_id。")
+        self._vocab_size = len(tokenizer)
 
     def _decode_token(self, token_id):
         token_id = int(token_id)
@@ -661,6 +637,68 @@ def _generate_token_ids(
     generated_ids = []
     current_logits = logits
     generated_text = ""
+    optimization = getattr(session.model, "inference_optimization_config", None)
+    block_size = int(getattr(optimization, "dspark_block_size", 0) or 0)
+    draft_head = getattr(session.model, "markov_head", None)
+    # 结构化约束需要逐 token 更新允许集合，不能把候选块一次提交。
+    use_speculative = (
+        block_size > 1
+        and draft_head is not None
+        and constraint is None
+        and session.layer_states is not None
+        and bool(getattr(getattr(session.model, "config", None), "dspark_mtp_enabled", False))
+        and float(getattr(generation_config, "repetition_penalty", 1.0) or 1.0) == 1.0
+        and int(getattr(generation_config, "top_k", 0) or 0) == 0
+    )
+    if use_speculative:
+        from .speculative import speculative_decode
+
+        temperature, top_p = _generation_sampling_parameters(generation_config)
+        remaining = max(0, int(max_new_tokens))
+        while remaining:
+            with torch.autocast(
+                device_type=session.device.type,
+                dtype=next(session.model.parameters()).dtype,
+                enabled=_autocast_enabled(session.device, next(session.model.parameters()).dtype),
+            ):
+                input_ids = torch.tensor(
+                    [session.token_ids], dtype=torch.long, device=session.device
+                )
+                sequence, states, block_logits, session.mtp_hidden_states = speculative_decode(
+                    session.model,
+                    draft_head,
+                    input_ids,
+                    min(block_size, remaining),
+                    draft_k=min(block_size, remaining),
+                    temperature=temperature,
+                    top_p=top_p,
+                    layer_states=session.layer_states,
+                    thinking_mode_ids=torch.tensor([session.thinking_mode_ids], device=session.device),
+                    target_channel_ids=torch.tensor([session.target_channel_ids], device=session.device),
+                    next_thinking_mode_id=thinking_mode_id,
+                    next_target_channel_id=target_channel_id,
+                    prefix_logits=current_logits,
+                    prefix_hidden_states=session.mtp_hidden_states,
+                    return_hidden_states=True,
+                    stop_token_ids=(eos_token_id, pad_token_id),
+                    return_logits=True,
+                )
+            block_ids = sequence[0, input_ids.size(1):].tolist()
+            session.layer_states = tuple(states)
+            session.token_ids.extend(block_ids)
+            session.thinking_mode_ids.extend([int(thinking_mode_id)] * len(block_ids))
+            session.target_channel_ids.extend([int(target_channel_id)] * len(block_ids))
+            if block_logits is not None:
+                current_logits = block_logits
+            generated_ids.extend(block_ids)
+            for token_id in block_ids:
+                if on_token is not None:
+                    on_token(token_id, tokenizer.decode([token_id], skip_special_tokens=True))
+            if len(block_ids) < min(block_size, remaining):
+                break
+            remaining -= len(block_ids)
+        return generated_ids, current_logits
+
     for _step in range(max(0, int(max_new_tokens))):
         if constraint is not None and constraint.is_complete(generated_text):
             break
@@ -682,8 +720,8 @@ def _generate_token_ids(
             on_token(next_id, token_text)
         with torch.autocast(
             device_type=session.device.type,
-            dtype=GlobalConfig.autocast_dtype,
-            enabled=_autocast_enabled(session.device),
+            dtype=next(session.model.parameters()).dtype,
+            enabled=_autocast_enabled(session.device, next(session.model.parameters()).dtype),
         ):
             current_logits = session.append(
                 next_id,
@@ -729,12 +767,10 @@ def _generate_single_response(
     )
     prompt = render_prompt_from_messages(
         prompt_messages,
-        template_version=GlobalConfig.chat_template_version,
         add_generation_prompt=True,
     )
     prompt_segments = render_prompt_segments_from_messages(
         prompt_messages,
-        template_version=GlobalConfig.chat_template_version,
         add_generation_prompt=True,
         thinking_mode=actual_thinking_mode,
         include_thinking=True,
@@ -748,8 +784,8 @@ def _generate_single_response(
     session = InferenceSession(model, request_id=request_id)
     with torch.autocast(
         device_type=session.device.type,
-        dtype=GlobalConfig.autocast_dtype,
-        enabled=_autocast_enabled(session.device),
+        dtype=next(session.model.parameters()).dtype,
+        enabled=_autocast_enabled(session.device, next(session.model.parameters()).dtype),
     ):
         logits = session.prefill(
             prompt_ids,
@@ -790,8 +826,8 @@ def _generate_single_response(
             # thinking 结束后需要把“下一 token 是 answer”的控制信号作用到最后一个上下文 token。
             with torch.autocast(
                 device_type=session.device.type,
-                dtype=GlobalConfig.autocast_dtype,
-                enabled=_autocast_enabled(session.device),
+                dtype=next(session.model.parameters()).dtype,
+                enabled=_autocast_enabled(session.device, next(session.model.parameters()).dtype),
             ):
                 logits = session.rebuild_on_switch(
                     last_thinking_mode_id=thinking_mode_id,

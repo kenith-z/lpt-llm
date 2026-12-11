@@ -17,7 +17,9 @@ from lpt_config import (
     DEFAULT_TRAINING_SEED,
     GenerationConfig,
     GlobalConfig,
+    TrainingOptimizationConfig,
     TOKENIZER_PATH,
+    build_lpt_v2_profile_config,
     build_longrope2_uniform_factors,
     load_longrope2_factors_file,
 )
@@ -29,7 +31,6 @@ from lpt_data import (
     summarize_dataset_sources,
     summarize_dataset_types,
 )
-from lpt_eval import build_lpt_v2_profile_config
 from lpt_model import LPTV2, load_lpt_v2_checkpoint
 from lpt_runtime import (
     apply_inference_execution_plan,
@@ -48,7 +49,6 @@ class LongRoPE2WorkflowOptions:
 
     train_max_sequence_length: int | None = None
     train_rope_cache_max_sequence_length: int | None = None
-    inference_rope_cache_max_sequence_length: int | None = None
     original_window: int | None = None
     target_window: int | None = None
     long_factors_path: Path | None = None
@@ -102,7 +102,6 @@ def build_tokenizer_metadata(tokenizer, tokenizer_path=TOKENIZER_PATH):
         "pad_token": getattr(tokenizer, "pad_token", None),
         "pad_token_id": getattr(tokenizer, "pad_token_id", None),
         "special_tokens_map": special_tokens_map,
-        "chat_template_version": GlobalConfig.chat_template_version,
     }
 
 
@@ -131,20 +130,30 @@ def load_dataset_from_manifest(
     return dataset
 
 
-def _completed_chat_cache_entries(manifest_path, cache_dir, tokenizer, args, resume_checkpoint):
+def consumed_cache_paths(progress):
+    """按原始源文件标识保护已经参与训练的缓存，包括未完成的 epoch。"""
+    return tuple(
+        entry["entry_key"] for entry in (progress or {}).get("entries", ())
+        if entry.get("total_consumed_samples", 0) > 0
+    )
+
+
+def _completed_chat_cache_entries(manifest_path, cache_dir, tokenizer, args, resume_checkpoint, *, progress=None):
     """只跳过进度已完成且缓存仍与当前编码策略一致的源文件。"""
     if resume_checkpoint is None:
         return {}
     from lpt_data.chat_token_cache_dataset import (
         ChatTokenCache,
-        _chat_tokenizer_fingerprint,
+        chat_cache_matches,
+        ChatTokenCacheManifestDataset,
         _encoding_signature,
         chat_cache_subdir_name,
     )
     from lpt_data.io import entry_progress_key, load_manifest_entries, resolve_manifest_dataset_path
     from lpt_training import load_data_progress
 
-    progress = load_data_progress(resume_checkpoint)
+    if progress is None:
+        progress = load_data_progress(resume_checkpoint)
     if not isinstance(progress, dict):
         return {}
     progress_entries = progress.get("entries")
@@ -155,10 +164,11 @@ def _completed_chat_cache_entries(manifest_path, cache_dir, tokenizer, args, res
         for item in progress_entries
         if isinstance(item, dict) and isinstance(item.get("entry_key"), str)
     }
-    tokenizer_hash = _chat_tokenizer_fingerprint(tokenizer)["sha256"]
+    from lpt_data.cache import tokenizer_fingerprint
+
+    tokenizer_identity = tokenizer_fingerprint(tokenizer, None)
     encoding = _encoding_signature(
         thinking_mode=args.thinking_mode,
-        template_version=GlobalConfig.chat_template_version,
         max_sequence_length=None,
         expected_types={"chat"},
     )
@@ -196,9 +206,8 @@ def _completed_chat_cache_entries(manifest_path, cache_dir, tokenizer, args, res
             cache = ChatTokenCache(cache_path)
             try:
                 compatible = (
-                    cache.fingerprint_matches([path])
-                    and cache.manifest.get("tokenizer", {}).get("sha256") == tokenizer_hash
-                    and cache.manifest.get("encoding") == encoding
+                    chat_cache_matches(cache, [path], tokenizer_identity=tokenizer_identity, encoding=encoding)
+                    and state["source_content_hash"] == ChatTokenCacheManifestDataset._cache_fingerprint(cache)
                     and len(cache) == source_count
                 )
             finally:
@@ -221,11 +230,15 @@ def load_chat_training_dataset(manifest_path, tokenizer, args, *, resume_checkpo
         ensure_manifest_chat_token_cache,
     )
 
+    from lpt_data.token_cache_dataset import ResumeCacheConflict
+    from lpt_training import load_data_progress
+
     cache_dir = getattr(args, "token_cache_dir", None)
     if getattr(args, "token_cache_enabled", False) and cache_dir is not None:
         try:
+            progress = load_data_progress(resume_checkpoint) if resume_checkpoint is not None else {}
             completed_entries = _completed_chat_cache_entries(
-                manifest_path, cache_dir, tokenizer, args, resume_checkpoint,
+                manifest_path, cache_dir, tokenizer, args, resume_checkpoint, progress=progress,
             )
             from lpt_data.io import load_manifest_entries, resolve_manifest_dataset_path, entry_progress_key
 
@@ -247,12 +260,12 @@ def load_chat_training_dataset(manifest_path, tokenizer, args, *, resume_checkpo
                 tokenizer,
                 expected_types={"chat"},
                 thinking_mode=args.thinking_mode,
-                template_version=GlobalConfig.chat_template_version,
                 # 保留完整样本，LongRoPE2 可在每个 batch 动态选取窗口。
                 max_sequence_length=None,
                 num_workers=args.data_reader_num_workers,
                 chunk_bytes=args.data_reader_chunk_bytes,
                 skip_paths=skip_paths,
+                consumed_paths=consumed_cache_paths(progress),
             )
             dataset = ChatTokenCacheManifestDataset(
                 manifest_path=manifest_path,
@@ -269,6 +282,8 @@ def load_chat_training_dataset(manifest_path, tokenizer, args, *, resume_checkpo
             print(f"types={dataset.summary_types}")
             print(f"sources={dataset.summary_sources}")
             return dataset, cache_dir
+        except ResumeCacheConflict:
+            raise
         except Exception as exc:
             if getattr(args, "build_cache_only", False):
                 raise RuntimeError("对话 token cache 构建失败。") from exc
@@ -341,8 +356,6 @@ def apply_longrope2_runtime_overrides(options):
             GlobalConfig.train_rope_cache_max_sequence_length = int(options.train_max_sequence_length)
     if options.train_rope_cache_max_sequence_length is not None:
         GlobalConfig.train_rope_cache_max_sequence_length = int(options.train_rope_cache_max_sequence_length)
-    if options.inference_rope_cache_max_sequence_length is not None:
-        GlobalConfig.inference_rope_cache_max_sequence_length = int(options.inference_rope_cache_max_sequence_length)
 
 
 def apply_longrope2_model_config_overrides(config, options):
@@ -370,15 +383,10 @@ def apply_longrope2_model_config_overrides(config, options):
     return config.with_overrides(**overrides) if overrides else config
 
 
-def build_workflow_model_config(args, *, checkpoint_path=None):
+def build_workflow_model_config(args):
     """根据 profile/preset/LongRoPE2 CLI 构建 v2 ModelConfig。"""
-    if checkpoint_path is not None and Path(checkpoint_path).exists():
-        # 恢复训练/推理时以 checkpoint 内完整 ModelConfig 为准，CLI preset 不再二次覆盖结构。
-        loaded = load_lpt_v2_checkpoint(checkpoint_path, map_location="cpu", strict=False)
-        return loaded.model.config
     config = build_lpt_v2_profile_config(args.profile, preset=args.preset)
     options = build_longrope2_options_from_args(args)
-    apply_longrope2_runtime_overrides(options)
     return apply_longrope2_model_config_overrides(config, options)
 
 
@@ -388,17 +396,17 @@ def instantiate_model(vocabulary_size, config, *, device="auto", dtype="auto"):
     torch_dtype = resolve_torch_dtype(dtype, device=torch_device)
     GlobalConfig.parameter_dtype = torch_dtype
     GlobalConfig.device = torch_device
-    model = LPTV2(vocabulary_size, config)
+    model = LPTV2(vocabulary_size, config, parameter_dtype=torch_dtype)
     model.to(device=torch_device, dtype=torch_dtype)
     return model
 
 
 def load_checkpoint_model(checkpoint_path, *, device="auto", dtype="auto", strict=True):
     """加载 LPT v2 checkpoint 并放置到目标设备。"""
-    loaded = load_lpt_v2_checkpoint(checkpoint_path, map_location="cpu", strict=strict)
-    model = loaded.model
     torch_device = resolve_torch_device(device)
     torch_dtype = resolve_torch_dtype(dtype, device=torch_device)
+    loaded = load_lpt_v2_checkpoint(checkpoint_path, map_location="cpu", strict=strict, parameter_dtype=torch_dtype)
+    model = loaded.model
     model.to(device=torch_device, dtype=torch_dtype)
     GlobalConfig.device = torch_device
     GlobalConfig.parameter_dtype = torch_dtype
@@ -434,13 +442,8 @@ def find_existing_model_checkpoint(*candidates):
 
 def load_state_dict_weights(model, weight_path):
     """加载 plain state_dict 推理权重。"""
-    state_dict = torch.load(Path(weight_path), map_location="cpu", weights_only=False)
-    incompatible = model.load_state_dict(state_dict, strict=True)
-    if incompatible.missing_keys or incompatible.unexpected_keys:
-        raise ValueError(
-            "推理权重键不匹配: "
-            f"missing={incompatible.missing_keys}, unexpected={incompatible.unexpected_keys}"
-        )
+    state_dict = torch.load(Path(weight_path), map_location="cpu", weights_only=True)
+    model.load_state_dict(state_dict, strict=True)
 
 
 def apply_execution_plan_for_inference(model, execution_config=None):
@@ -512,6 +515,7 @@ def add_training_arguments(parser, recipe=None):
     """注册通用训练参数。"""
     recipe = recipe or DEFAULT_TRAINING_RECIPE
     add_model_arguments(parser, recipe=recipe)
+    parser.add_argument("--training-optimization-config", type=Path, default=None, help="训练优化配置 JSON；只接受训练参数。")
     parser.add_argument("--epochs", type=int, default=recipe.target_total_epochs, help="训练 epoch 数。")
     parser.add_argument("--target-total-epochs", dest="epochs", type=int, help="训练总 epoch 数，等价于 --epochs。")
     parser.add_argument("--max-steps", type=int, default=recipe.max_steps, help="最多训练 step 数；不传表示按 epochs 跑完整数据。")
@@ -522,7 +526,7 @@ def add_training_arguments(parser, recipe=None):
     parser.add_argument("--no-gradient-checkpointing", dest="gradient_checkpointing", action="store_false", help="关闭梯度检查点。")
     parser.add_argument("--gradient-accumulation-steps", type=int, default=recipe.gradient_accumulation_steps, help="梯度累积步数。")
     parser.add_argument("--max-grad-norm", type=float, default=recipe.max_grad_norm, help="梯度裁剪阈值。")
-    parser.add_argument("--lm-loss-chunk-tokens", type=int, default=recipe.lm_loss_chunk_tokens, help="LM loss 分块 token 数；显存充足时调大可减少 kernel 调度。")
+    parser.add_argument("--lm-loss-chunk-tokens", type=int, default=recipe.lm_loss_chunk_tokens, help="每块最多投影多少个监督位置，适用于主词表头和辅助词表头。")
     parser.add_argument("--warmup-ratio", type=float, default=recipe.warmup_ratio, help="warmup 占计划训练 step 数的比例。")
     parser.add_argument("--log-interval", type=int, default=recipe.log_interval_steps, help="日志间隔。")
     parser.add_argument("--eval-interval", type=int, default=recipe.eval_interval_steps, help="验证间隔，0 表示关闭。")
@@ -565,7 +569,6 @@ def add_longrope2_training_arguments(parser: ArgumentParser, recipe=None):
     recipe = recipe or DEFAULT_TRAINING_RECIPE
     parser.add_argument("--train-max-sequence-length", type=int, default=recipe.train_max_sequence_length, help="训练截断长度。")
     parser.add_argument("--train-rope-cache-max-sequence-length", type=int, default=recipe.train_rope_cache_max_sequence_length, help="训练 RoPE cache 长度。")
-    parser.add_argument("--inference-rope-cache-max-sequence-length", type=int, default=recipe.inference_rope_cache_max_sequence_length, help="推理 RoPE cache 长度。")
     parser.add_argument("--longrope2-original-window", type=int, default=recipe.longrope2_original_window, help="LongRoPE2 原始窗口。")
     parser.add_argument("--longrope2-target-window", type=int, default=recipe.longrope2_target_window, help="LongRoPE2 目标窗口。")
     parser.add_argument("--longrope2-long-factors-path", type=Path, default=recipe.longrope2_long_factors_path, help="LongRoPE2 factors 文件。")
@@ -597,7 +600,6 @@ def build_longrope2_options_from_args(args):
     return LongRoPE2WorkflowOptions(
         train_max_sequence_length=getattr(args, "train_max_sequence_length", None),
         train_rope_cache_max_sequence_length=getattr(args, "train_rope_cache_max_sequence_length", None),
-        inference_rope_cache_max_sequence_length=getattr(args, "inference_rope_cache_max_sequence_length", None),
         original_window=getattr(args, "longrope2_original_window", None),
         target_window=getattr(args, "longrope2_target_window", None),
         long_factors_path=getattr(args, "longrope2_long_factors_path", None),
@@ -619,8 +621,12 @@ def merge_training_args_with_recipe(args, recipe):
         "manifest_path": recipe.manifest_path,
         "artifact_dir": recipe.artifact_dir,
         "epochs": recipe.target_total_epochs,
+        "optimization_config": recipe.optimization_config,
+        "training_optimization_config": None,
         "max_steps": recipe.max_steps,
         "learning_rate": recipe.learning_rate,
+        "optimizer_type": recipe.optimizer_type,
+        "gradient_checkpointing": recipe.gradient_checkpointing,
         "weight_decay": recipe.weight_decay,
         "gradient_accumulation_steps": recipe.gradient_accumulation_steps,
         "max_grad_norm": recipe.max_grad_norm,
@@ -660,7 +666,6 @@ def merge_training_args_with_recipe(args, recipe):
         "no_save_inference_weights": False,
         "train_max_sequence_length": recipe.train_max_sequence_length,
         "train_rope_cache_max_sequence_length": recipe.train_rope_cache_max_sequence_length,
-        "inference_rope_cache_max_sequence_length": recipe.inference_rope_cache_max_sequence_length,
         "longrope2_original_window": recipe.longrope2_original_window,
         "longrope2_target_window": recipe.longrope2_target_window,
         "longrope2_long_factors_path": recipe.longrope2_long_factors_path,
@@ -690,4 +695,6 @@ def merge_training_args_with_recipe(args, recipe):
         if hasattr(args, "__dict__"):
             source.update(vars(args))
         defaults.update(source)
+    if defaults["training_optimization_config"] is not None:
+        defaults["optimization_config"] = TrainingOptimizationConfig.load_json(defaults["training_optimization_config"])
     return SimpleNamespace(**defaults)

@@ -17,6 +17,13 @@ import torch
 import torch.nn.functional as F
 
 
+def _materialize_weight(weight, *, device, dtype):
+    """统一读取普通 Tensor 与量化专家权重。"""
+    if hasattr(weight, "to_tensor"):
+        return weight.to_tensor(device=device, dtype=dtype)
+    return weight.to(device=device, dtype=dtype)
+
+
 def grouped_swiglu_cpu(
     sorted_x: torch.Tensor,
     expert_w1: torch.Tensor,
@@ -32,6 +39,9 @@ def grouped_swiglu_cpu(
     切片和 ``F.linear`` 都保持 autograd 图，未被选中的专家仍会得到
     形状完整的零梯度。
     """
+    expert_w1 = _materialize_weight(expert_w1, device=sorted_x.device, dtype=sorted_x.dtype)
+    expert_w2 = _materialize_weight(expert_w2, device=sorted_x.device, dtype=sorted_x.dtype)
+    expert_w3 = _materialize_weight(expert_w3, device=sorted_x.device, dtype=sorted_x.dtype)
     if sorted_x.ndim != 2:
         raise ValueError("sorted_x 必须是二维 [tokens, hidden] 张量。")
     if expert_w1.ndim != 3 or expert_w2.ndim != 3 or expert_w3.ndim != 3:
@@ -81,9 +91,9 @@ def grouped_swiglu_cuda(
     if not sorted_x.is_cuda:
         raise ValueError("grouped_swiglu_cuda 只接受 CUDA 张量。")
     grouped_x = sorted_x if sorted_x.dtype == torch.bfloat16 else sorted_x.to(torch.bfloat16)
-    w1 = expert_w1.to(device=grouped_x.device, dtype=torch.bfloat16).transpose(1, 2)
-    w2 = expert_w2.to(device=grouped_x.device, dtype=torch.bfloat16).transpose(1, 2)
-    w3 = expert_w3.to(device=grouped_x.device, dtype=torch.bfloat16).transpose(1, 2)
+    w1 = _materialize_weight(expert_w1, device=grouped_x.device, dtype=torch.bfloat16).transpose(1, 2)
+    w2 = _materialize_weight(expert_w2, device=grouped_x.device, dtype=torch.bfloat16).transpose(1, 2)
+    w3 = _materialize_weight(expert_w3, device=grouped_x.device, dtype=torch.bfloat16).transpose(1, 2)
 
     hidden_a = F.grouped_mm(grouped_x, w1, offs=offsets)
     hidden_b = F.grouped_mm(grouped_x, w3, offs=offsets)

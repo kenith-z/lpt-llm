@@ -9,6 +9,7 @@ import torch
 
 from lpt_config import BaselineEvalConfig
 from lpt_config.profiles import build_lpt_v2_profile_config, parse_profile_list
+from lpt_inference.request import decode, prefill
 from lpt_model import LPTV2
 
 from .utils import (
@@ -195,7 +196,7 @@ def run_lpt_v2_baselines(
                 device=target_device,
             )
             with torch.no_grad():
-                logits, states = model.prefill(input_ids, request_id=f"baseline-{profile}")
+                logits, states = prefill(model, input_ids, request_id=f"baseline-{profile}")
                 loss, perplexity = next_token_loss(logits, input_ids)
                 decode_states = states
                 decode_logits = logits[:, -1:, :]
@@ -214,7 +215,7 @@ def run_lpt_v2_baselines(
                         dtype=torch.long,
                         device=target_device,
                     )
-                    decode_logits, decode_states = model.decode(
+                    decode_logits, decode_states = decode(model,
                         next_ids,
                         attention_mask=full_mask,
                         layer_states=decode_states,

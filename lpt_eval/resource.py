@@ -12,6 +12,7 @@ import torch
 from lpt_config import count_retnet_assist_enabled_layers
 from lpt_config import ResourceEvalConfig
 from lpt_config.profiles import build_lpt_v2_profile_config
+from lpt_inference.request import decode, prefill
 from lpt_model import LPTV2, load_lpt_v2_checkpoint
 
 from .utils import (
@@ -267,7 +268,7 @@ def run_lpt_v2_resource_report(
     with torch.no_grad():
         _synchronize_if_needed(target_device)
         prefill_start = perf_counter()
-        logits, states = model.prefill(input_ids, request_id="resource-report")
+        logits, states = prefill(model, input_ids, request_id="resource-report")
         _synchronize_if_needed(target_device)
         prefill_elapsed = perf_counter() - prefill_start
 
@@ -291,7 +292,7 @@ def run_lpt_v2_resource_report(
             )
             _synchronize_if_needed(target_device)
             decode_start = perf_counter()
-            decode_logits, decode_states = model.decode(
+            decode_logits, decode_states = decode(model,
                 next_ids,
                 attention_mask=full_mask,
                 layer_states=decode_states,

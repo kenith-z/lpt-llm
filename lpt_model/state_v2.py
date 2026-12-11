@@ -9,6 +9,8 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import Any
 
+import torch
+
 
 ATTENTION_LAYER_STATE_V2_TYPE = "attention_layer_state_v2"
 RETNET_ASSIST_STATE_TYPE = "retnet_assist_state"
@@ -61,6 +63,8 @@ class PagedKVReference:
     page_ids: tuple[int, ...] = ()
     token_count: int = 0
     window_token_count: int = 0
+    row_token_counts: Any = None
+    row_window_token_counts: Any = None
 
     def __post_init__(self):
         """规范化字段类型。"""
@@ -69,6 +73,10 @@ class PagedKVReference:
         object.__setattr__(self, "page_ids", tuple(int(page_id) for page_id in self.page_ids))
         object.__setattr__(self, "token_count", int(self.token_count))
         object.__setattr__(self, "window_token_count", int(self.window_token_count))
+        for name in ("row_token_counts", "row_window_token_counts"):
+            value = getattr(self, name)
+            if value is not None and hasattr(value, "to"):
+                object.__setattr__(self, name, value.to(dtype=torch.long))
 
     def trim(self, kept_page_ids, *, token_count=None, window_token_count=None):
         """返回裁剪后的 Paged KV 引用，不触碰任何 Assist state。"""
@@ -95,6 +103,55 @@ class PagedKVReference:
 
 
 @dataclass(frozen=True)
+class SparseAttentionState:
+    """Sparse Attention 压缩 latent 和索引 K 缓存状态。
+
+    用于跨层共享压缩结果：
+    - compress_latent: 压缩后的 KV latent（RoPE 前），供 Indexer 使用
+    - compress_latent_with_rope: 压缩后的 KV latent（RoPE 后），供 Attention 使用
+    - index_k: Indexer 的 K cache（RoPE 后），供非源层共享
+    - token_count: 累计处理的 token 数量
+    - compressor_kv_state: Compressor 的部分组 KV 状态（decode 模式）
+    - compressor_score_state: Compressor 的部分组 score 状态（decode 模式）
+    """
+
+    request_id: str
+    layer_index: int
+    compress_latent: Any = None  # [batch, n_groups, head_dim] 压缩 latent（RoPE 前）
+    compress_latent_with_rope: Any = None  # [batch, n_groups, head_dim] 压缩 latent（RoPE 后）
+    index_k: Any = None  # [batch, n_compressed, index_head_dim] Indexer K cache
+    token_count: int = 0
+    # 修复问题5：将模块级缓存移入请求状态
+    compressor_kv_state: Any = None  # [batch, compress_ratio, head_dim] Compressor 的部分组 KV
+    compressor_score_state: Any = None  # [batch, compress_ratio, head_dim] Compressor 的部分组 score
+    row_token_counts: Any = None
+    row_group_counts: Any = None
+
+    def __post_init__(self):
+        """规范化字段类型。"""
+        object.__setattr__(self, "request_id", str(self.request_id))
+        object.__setattr__(self, "layer_index", int(self.layer_index))
+        object.__setattr__(self, "token_count", int(self.token_count))
+        for name in ("row_token_counts", "row_group_counts"):
+            value = getattr(self, name)
+            if value is not None and hasattr(value, "to"):
+                object.__setattr__(self, name, value.to(dtype=torch.long))
+
+    def to_dict(self):
+        """序列化状态元数据；不包含实际张量内容。"""
+        return {
+            "request_id": self.request_id,
+            "layer_index": self.layer_index,
+            "token_count": self.token_count,
+            "has_compress_latent": self.compress_latent is not None,
+            "has_compress_latent_with_rope": self.compress_latent_with_rope is not None,
+            "has_index_k": self.index_k is not None,
+            "has_compressor_kv_state": self.compressor_kv_state is not None,
+            "has_compressor_score_state": self.compressor_score_state is not None,
+        }
+
+
+@dataclass(frozen=True)
 class AttentionLayerState:
     """Attention v2 状态，只持有 Paged KV 引用或 dense KV 兼容槽。"""
 
@@ -103,17 +160,23 @@ class AttentionLayerState:
     paged_kv_ref: PagedKVReference | None = None
     dense_kv_state: tuple[Any, ...] = ()
     state_type: str = ATTENTION_LAYER_STATE_V2_TYPE
+    # 稠密滑窗会裁掉旧 KV，逻辑位置仍按所有已消费 token 累计。
+    dense_token_count: int = 0
+    row_token_counts: Any = None
+    row_window_token_counts: Any = None
+    row_paged_kv_refs: Any = None
 
     def __post_init__(self):
         """规范化字段类型。"""
         object.__setattr__(self, "request_id", str(self.request_id))
         object.__setattr__(self, "layer_index", int(self.layer_index))
         object.__setattr__(self, "dense_kv_state", tuple(self.dense_kv_state))
-        if self.paged_kv_ref is not None:
-            if self.paged_kv_ref.request_id != self.request_id:
-                raise ValueError("Paged KV 引用的 request_id 必须与 AttentionLayerState 一致。")
-            if self.paged_kv_ref.layer_index != self.layer_index:
-                raise ValueError("Paged KV 引用的 layer_index 必须与 AttentionLayerState 一致。")
+        if self.dense_kv_state and not self.dense_token_count:
+            object.__setattr__(self, "dense_token_count", int(self.dense_kv_state[0].size(-2)))
+        for name in ("row_token_counts", "row_window_token_counts"):
+            value = getattr(self, name)
+            if value is not None and hasattr(value, "to"):
+                object.__setattr__(self, name, value.to(dtype=torch.long))
 
     def trim_paged_kv(self, kept_page_ids, *, token_count=None, window_token_count=None):
         """只替换 Paged KV 引用，保持 Attention 状态其它字段不变。"""
@@ -157,6 +220,10 @@ class RetNetAssistState:
     alpha_context: float | None = None
     release_metadata: StateReleaseMetadata | None = None
     state_type: str = RETNET_ASSIST_STATE_TYPE
+    # 标量计数用于请求统计；递归计算使用每行实际可见的历史长度。
+    row_token_counts: Any = None
+    row_history_counts: Any = None
+    last_segment_ids: Any = None
 
     def __post_init__(self):
         """规范化字段类型。"""
@@ -258,6 +325,12 @@ class xLSTMMemoryState:
     adapter_delta_norm: float | None = None
     release_metadata: StateReleaseMetadata | None = None
     state_type: str = XLSTM_MEMORY_STATE_TYPE
+    row_token_counts: Any = None
+    row_history_counts: Any = None
+    last_segment_ids: Any = None
+    row_last_decay: Any = None
+    row_decay_counts: Any = None
+    row_reset_counts: Any = None
 
     def __post_init__(self):
         """规范化字段类型。"""
@@ -301,39 +374,18 @@ class xLSTMMemoryState:
 
 @dataclass(frozen=True)
 class LayerStateV2:
-    """单层 v2 状态组合，四类状态互相隔离。"""
+    """单层 v2 状态组合，五类状态互相隔离。"""
 
     attention: AttentionLayerState | None = None
     retnet_assist: RetNetAssistState | None = None
     moe: MoELayerState | None = None
     xlstm_memory: xLSTMMemoryState | None = None
-
-    def __post_init__(self):
-        """校验同一 LayerStateV2 内各子状态的 request/layer 一致性。"""
-        states = tuple(
-            state
-            for state in (
-                self.attention,
-                self.retnet_assist,
-                self.moe,
-                self.xlstm_memory,
-            )
-            if state is not None
-        )
-        if not states:
-            return
-
-        request_ids = {state.request_id for state in states}
-        if len(request_ids) != 1:
-            raise ValueError("LayerStateV2 内所有状态必须绑定同一个 request_id。")
-        layer_indices = {state.layer_index for state in states}
-        if len(layer_indices) != 1:
-            raise ValueError("LayerStateV2 内所有状态必须绑定同一个 layer_index。")
+    sparse_attention: SparseAttentionState | None = None  # 修复 A/C：跨层共享压缩状态
 
     @property
     def request_id(self):
         """返回本层状态绑定的 request_id；空状态返回 None。"""
-        for state in (self.attention, self.retnet_assist, self.moe, self.xlstm_memory):
+        for state in (self.attention, self.retnet_assist, self.moe, self.xlstm_memory, self.sparse_attention):
             if state is not None:
                 return state.request_id
         return None
@@ -341,7 +393,7 @@ class LayerStateV2:
     @property
     def layer_index(self):
         """返回本层状态绑定的 layer_index；空状态返回 None。"""
-        for state in (self.attention, self.retnet_assist, self.moe, self.xlstm_memory):
+        for state in (self.attention, self.retnet_assist, self.moe, self.xlstm_memory, self.sparse_attention):
             if state is not None:
                 return state.layer_index
         return None
@@ -384,4 +436,5 @@ class LayerStateV2:
             "retnet_assist": None if self.retnet_assist is None else self.retnet_assist.to_dict(),
             "moe": None if self.moe is None else self.moe.to_dict(),
             "xlstm_memory": None if self.xlstm_memory is None else self.xlstm_memory.to_dict(),
+            "sparse_attention": None if self.sparse_attention is None else self.sparse_attention.to_dict(),
         }

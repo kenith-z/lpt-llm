@@ -21,7 +21,7 @@ from lpt_protocol import (
     THINKING_MODE_OFF,
     THINKING_MODE_AUTO,
     target_channel_to_id,
-    get_template_spec,
+    LPT_DS_TEMPLATE,
     render_training_segments,
     thinking_mode_to_id,
 )
@@ -193,7 +193,7 @@ def prepare_tokenizer(tokenizer):
     if tokenizer.eos_token is None:
         raise ValueError("当前 tokenizer 未定义 eos_token。")
 
-    template_spec = get_template_spec(GlobalConfig.chat_template_version)
+    template_spec = LPT_DS_TEMPLATE
     if tokenizer.eos_token != template_spec.eos_token:
         raise ValueError(
             "当前 tokenizer 的 eos_token 与模板定义不一致: "
@@ -260,7 +260,6 @@ def encode_training_sample(sample, tokenizer, max_length=None, *, thinking_mode=
         )
     rendered_segments = render_training_segments(
         sample,
-        template_version=GlobalConfig.chat_template_version,
         thinking_mode=thinking_mode,
     )
     input_ids, labels, thinking_mode_ids, target_channel_ids = _tokenize_rendered_segments(
@@ -331,52 +330,21 @@ def _encode_pre_tokenized_text_sample(sample, token_ids, max_length):
     sample_id = str(sample.get("id", "<unknown>"))
     thinking_mode_id = thinking_mode_to_id(THINKING_MODE_OFF)
     answer_channel_id = target_channel_to_id(TARGET_CHANNEL_ANSWER)
-    if isinstance(token_ids, np.ndarray):
-        # 先截断 mmap/数组视图再转换 dtype，避免旧 cache 中超长记录产生
-        # 不会参与训练的整条 int64 临时副本。
-        token_array = np.asarray(token_ids)
-        if max_length is not None:
-            max_length = int(max_length)
-            if max_length <= 0:
-                raise ValueError("max_length 必须是正整数。")
-            token_array = token_array[:max_length]
-        token_array = token_array.astype(np.int64, copy=False)
-        if token_array.size < 2:
-            raise ValueError(
-                f"样本 {sample_id} 预编码后不足 2 个 token，无法参与训练。"
-            )
-        return EncodedTrainingSample(
-            sample_id=sample_id,
-            input_ids=token_array,
-            labels=token_array,
-            thinking_mode_ids=np.full(
-                token_array.shape,
-                thinking_mode_id,
-                dtype=np.int64,
-            ),
-            target_channel_ids=np.full(
-                token_array.shape,
-                answer_channel_id,
-                dtype=np.int64,
-            ),
-        )
-    # 历史 tuple 路径：只出现在测试注入或旧缓存格式中。
-    token_ids = tuple(int(value) for value in token_ids)
+    # 先截断 mmap 视图，再转换索引类型，避免复制完整长记录。
     if max_length is not None:
         max_length = int(max_length)
         if max_length <= 0:
-            raise ValueError("max_length 必须是正整数。")
+            raise ValueError("max_length 必须为正整数。")
         token_ids = token_ids[:max_length]
-    if len(token_ids) < 2:
-        raise ValueError(
-            f"样本 {sample_id} 预编码后不足 2 个 token，无法参与训练。"
-        )
+    token_array = np.asarray(token_ids, dtype=np.int64)
+    if token_array.size < 2:
+        raise ValueError(f"样本 {sample_id} 预编码后不足 2 个 token，无法参与训练。")
     return EncodedTrainingSample(
         sample_id=sample_id,
-        input_ids=token_ids,
-        labels=token_ids,
-        thinking_mode_ids=tuple(thinking_mode_id for _ in token_ids),
-        target_channel_ids=tuple(answer_channel_id for _ in token_ids),
+        input_ids=token_array,
+        labels=token_array,
+        thinking_mode_ids=np.full(token_array.shape, thinking_mode_id, dtype=np.int64),
+        target_channel_ids=np.full(token_array.shape, answer_channel_id, dtype=np.int64),
     )
 
 
@@ -395,7 +363,6 @@ def estimate_training_sample_length(
     """
     rendered_segments = render_training_segments(
         sample,
-        template_version=GlobalConfig.chat_template_version,
         thinking_mode=thinking_mode,
     )
     token_count = 0

@@ -6,7 +6,6 @@ from .attention_backend import (
     AttentionBackendAttempt,
     AttentionBackendCapability,
     AttentionBackendDecision,
-    detect_available_attention_backends,
     resolve_attention_backend,
 )
 from .execution import (
@@ -38,7 +37,6 @@ __all__ = [
     "apply_inference_execution_plan",
     "build_execution_config",
     "describe_execution_plan",
-    "detect_available_attention_backends",
     "discover_visible_cuda_devices",
     "parse_cuda_visible_devices",
     "resolve_attention_backend",

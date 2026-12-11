@@ -30,8 +30,6 @@ from torch.utils.data import IterableDataset
 
 from .cache import (
     DEFAULT_JSONL_CHUNK_BYTES,
-    TOKEN_CACHE_FORMAT,
-    TOKEN_CACHE_SCHEMA_VERSION,
     TokenCache,
     build_token_cache,
     stable_path,
@@ -142,6 +140,10 @@ def _cache_is_compatible(
     return True
 
 
+class ResumeCacheConflict(ValueError):
+    """续训所依赖的缓存即将被覆盖，调用方必须保留原目录。"""
+
+
 def ensure_manifest_cache(
     manifest_path,
     cache_dir,
@@ -153,6 +155,7 @@ def ensure_manifest_cache(
     cache_label,
     overwrite=False,
     skip_paths=None,
+    consumed_paths=(),
     prepare_destination=None,
     include_zero_weight=False,
 ):
@@ -177,6 +180,7 @@ def ensure_manifest_cache(
     root = Path(cache_dir)
     root.mkdir(parents=True, exist_ok=True)
     skip_set = {Path(path).resolve() for path in (skip_paths or ())}
+    consumed_set = {Path(path).resolve() for path in consumed_paths}
     total_paths = len(paths)
     built_count = 0
     reused_count = 0
@@ -193,7 +197,8 @@ def ensure_manifest_cache(
             continue
 
         destination = root / cache_subdir_name_fn(path)
-        if prepare_destination is not None:
+        protected = path.resolve() in consumed_set
+        if prepare_destination is not None and not (protected and destination.exists()):
             prepare_destination(destination)
 
         cache = None
@@ -203,7 +208,7 @@ def ensure_manifest_cache(
                 cache = cache_class(destination)
                 compatible = bool(compatibility_checker(cache, [path]))
             except Exception:
-                # cache 缺文件、schema 不匹配或指纹失效都统一走重建路径。
+                # 缺少分片文件或源数据、编码策略变化时，重新构建该文件的缓存。
                 compatible = False
             finally:
                 # 无论是否复用都立即释放 mmap，避免重建时旧目录句柄占用。
@@ -212,6 +217,12 @@ def ensure_manifest_cache(
             if compatible:
                 reused_count += 1
                 continue
+
+        if protected and destination.exists():
+            raise ResumeCacheConflict(
+                f"续训账本中 {path} 已消费样本，现有缓存 {destination} 需要重建。"
+                "请核实源文件、编码策略及账本，或指定新的 --token-cache-dir 后重新验证进度。"
+            )
 
         print(
             f"[{cache_label}] 正在构建 {path_index}/{total_paths}: "
@@ -244,6 +255,7 @@ def ensure_manifest_token_cache(
     chunk_bytes=DEFAULT_JSONL_CHUNK_BYTES,
     overwrite=False,
     skip_paths=None,
+    consumed_paths=(),
     include_zero_weight=False,
 ):
     """按源文件增量校验或构建离线 token cache。
@@ -297,6 +309,7 @@ def ensure_manifest_token_cache(
         cache_label="token cache",
         overwrite=overwrite,
         skip_paths=skip_paths,
+        consumed_paths=consumed_paths,
         include_zero_weight=include_zero_weight,
     )
 
@@ -309,23 +322,9 @@ class TokenCacheManifestDataset(IterableDataset):
     _cache_class = TokenCache
     _cache_subdir_name = staticmethod(cache_subdir_name)
 
-    # 缓存格式的约束由数据集类型声明。chat/SFT/LoRA 子类只需覆盖这些
-    # 类属性即可复用下面的 manifest、进度和采样流程，不再依赖 text 的
-    # schema/drop_short 硬编码。
-    _cache_format = TOKEN_CACHE_FORMAT
-    _cache_schema_version = TOKEN_CACHE_SCHEMA_VERSION
+    # 记录保留策略决定 cache 序号与原文件序号是否一致。
     _cache_min_tokens = CACHE_MIN_TOKENS
     _cache_drop_short = CACHE_DROP_SHORT
-
-    # 这些字段会影响缓存内容或训练语义，纳入进度指纹。子类可通过覆盖
-    # 元组补充自己的编码策略字段（例如 chat 的 thinking/template 版本）。
-    _cache_fingerprint_strategy_fields = (
-        "max_sequence_length",
-        "min_tokens",
-        "drop_short",
-        "encoding",
-        "encoding_strategy",
-    )
 
     def __init__(
         self,
@@ -413,62 +412,30 @@ class TokenCacheManifestDataset(IterableDataset):
 
     @classmethod
     def _validate_cache_manifest(cls, cache):
-        """校验 cache 类型声明，子类可覆盖以增加专用约束。
+        """训练进度按源文件序号记账，缓存必须使用相同的短记录保留策略。"""
+        if cache.manifest.get("min_tokens") != cls._cache_min_tokens:
+            raise ValueError("token cache min_tokens 策略不匹配。")
+        if cache.manifest.get("drop_short") != cls._cache_drop_short:
+            raise ValueError("token cache 记录保留策略不匹配。")
 
-        ``TokenCache`` 和 ``ChatTokenCache`` 使用不同的磁盘格式，但共享
-        manifest 数据集编排。把格式、schema 及记录保留策略集中成类属性后，
-        这里不再把 text 的约束误用于 chat 数据集。
-        """
-        manifest = cache.manifest
-        expected_format = cls._cache_format
-        if expected_format is not None and manifest.get("format") != expected_format:
-            raise ValueError(
-                f"{expected_format} cache 格式不匹配："
-                f"{manifest.get('format')!r}。"
-            )
-        expected_schema = cls._cache_schema_version
-        if expected_schema is not None and int(
-            manifest.get("schema_version", -1)
-        ) != int(expected_schema):
-            raise ValueError(
-                f"{expected_format or 'token'} cache schema 版本不匹配。"
-            )
-        expected_min_tokens = cls._cache_min_tokens
-        if expected_min_tokens is not None and int(
-            manifest.get("min_tokens", -1)
-        ) != int(expected_min_tokens):
-            raise ValueError(
-                f"{expected_format or 'token'} cache min_tokens 策略不匹配。"
-            )
-        expected_drop_short = cls._cache_drop_short
-        if expected_drop_short is not None and bool(
-            manifest.get("drop_short", True)
-        ) is not bool(expected_drop_short):
-            if expected_drop_short is False:
-                detail = "必须保留全部记录（drop_short=False），否则 cache 序号与记录序号无法一一对应"
-            else:
-                detail = f"drop_short 必须为 {bool(expected_drop_short)!r}"
-            raise ValueError(
-                f"{expected_format or 'token'} cache 记录保留策略不匹配：{detail}。"
-            )
-
-    @classmethod
-    def _cache_fingerprint(cls, cache):
+    @staticmethod
+    def _cache_fingerprint(cache):
         """基于单个 cache manifest 生成稳定的内容指纹，不重新扫描 JSONL。
 
-        除源文件和 tokenizer 外，格式、schema、长度过滤及编码策略也会
+        除源文件和 tokenizer 外，长度过滤及实际编码策略也会
         改变训练样本。全部纳入指纹可避免旧 cache 与新策略共用同一进度账本。
         """
         digest = hashlib.sha256()
         payload = {
-            "format": cache.manifest.get("format"),
-            "schema_version": cache.manifest.get("schema_version"),
             "source_files": cache.manifest.get("source_files"),
-            "tokenizer": cache.manifest.get("tokenizer"),
+            "tokenizer_sha256": cache.manifest["tokenizer"]["sha256"],
             "source_record_ranges": cache.source_record_ranges(),
             "source_summaries": cache.source_summaries(),
         }
-        for field in cls._cache_fingerprint_strategy_fields:
+        if "encoding" in cache.manifest:
+            encoding = cache.manifest["encoding"]
+            payload["encoding"] = {key: encoding.get(key) for key in ("thinking_mode", "template", "max_sequence_length", "expected_types")}
+        for field in ("max_sequence_length", "min_tokens", "drop_short"):
             payload[field] = cache.manifest.get(field)
         digest.update(
             json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")

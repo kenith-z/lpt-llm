@@ -55,7 +55,7 @@ def display_model_parameter_summary(model, *, vocabulary_size=None):
 
 def display_checkpoint_summary(checkpoint_path):
     """加载并打印 checkpoint 关键元数据。"""
-    loaded = load_lpt_v2_checkpoint(checkpoint_path, map_location="cpu", strict=False)
+    loaded = load_lpt_v2_checkpoint(checkpoint_path, map_location="cpu", strict=True)
     checkpoint = loaded.checkpoint
     summary = {
         "path": str(Path(checkpoint_path)),

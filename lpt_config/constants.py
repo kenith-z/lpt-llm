@@ -23,8 +23,7 @@ MODEL_ABBR = "LPTv2"
 MODEL_NAME_EN = "Ling Pre-trained Transformer v2"
 # 模型中文全名，用于中文文档、控制台输出和报告。
 MODEL_NAME_ZH = "灵预 v2"
-# chat 模板版本号；变更该值意味着训练样本渲染语义发生变化。
-CHAT_TEMPLATE_VERSION = "lpt-ds-v1"
+
 
 # 最小开发规格：用于 CPU smoke、单元测试和快速验证结构连通性。
 LPT_V2_DEV_TINY_PRESET = "lpt_v2_dev_tiny"
@@ -198,13 +197,70 @@ DEFAULT_LORA_TARGET_MODULES = ("q_proj", "k_proj", "v_proj", "o_proj")
 
 # 默认启用采样；关闭时推理入口会走贪心解码。
 DEFAULT_GENERATION_DO_SAMPLE = True
-# softmax temperature，越低越接近确定性输出。
+# softmax temperature，越低越接近确定性输出（按 reasoning_effort 初始化）。
 DEFAULT_GENERATION_TEMPERATURE = 0.7
-# top-k 采样保留的候选 token 数。
-DEFAULT_GENERATION_TOP_K = 50
-# top-p nucleus 采样累计概率阈值。
-DEFAULT_GENERATION_TOP_P = 0.9
-# 兼容旧入口的生成总长度默认值；新入口优先使用 max_new_tokens。
+# top-k 采样保留的候选 token 数（0 表示保留所有候选）。
+DEFAULT_GENERATION_TOP_K = 0
+# top-p nucleus 采样累计概率阈值（1 表示保留全部概率质量）。
+DEFAULT_GENERATION_TOP_P = 1.0
+
+# ========== 推理努力等级（Reasoning Effort）==========
+# 推理努力等级定义：控制模型内部推理的深度和广度
+REASONING_EFFORT_LOW = "low"
+REASONING_EFFORT_MEDIUM = "medium"
+REASONING_EFFORT_HIGH = "high"
+REASONING_EFFORT_X_HIGH = "xHigh"
+REASONING_EFFORT_MAX = "max"
+REASONING_EFFORT_LEVELS = (
+    REASONING_EFFORT_LOW,
+    REASONING_EFFORT_MEDIUM,
+    REASONING_EFFORT_HIGH,
+    REASONING_EFFORT_X_HIGH,
+    REASONING_EFFORT_MAX,
+)
+DEFAULT_REASONING_EFFORT = REASONING_EFFORT_HIGH
+
+# reasoning_effort 到内部参数的映射
+REASONING_EFFORT_CONFIG = {
+    "low": {
+        "max_thinking_tokens": 0,
+        "thinking_mode": "off",
+        "temperature": 0.3,
+        "top_p": 1.0,
+        "top_k": 0,
+    },
+    "medium": {
+        "max_thinking_tokens": 512,
+        "thinking_mode": "auto",
+        "temperature": 0.7,
+        "top_p": 1.0,
+        "top_k": 0,
+    },
+    "high": {
+        "max_thinking_tokens": 2048,
+        "thinking_mode": "on",
+        "temperature": 0.9,
+        "top_p": 1.0,
+        "top_k": 0,
+    },
+    "xHigh": {
+        "max_thinking_tokens": 4096,
+        "thinking_mode": "on",
+        "temperature": 0.95,
+        "top_p": 1.0,
+        "top_k": 0,
+    },
+    "max": {
+        "max_thinking_tokens": 8192,
+        "thinking_mode": "on",
+        "temperature": 1.0,
+        "top_p": 1.0,
+        "top_k": 0,
+    },
+}
+# ========== 推理努力等级结束 ==========
+
+# 回答阶段最多追加的 token 数，对应 CLI 的 --max-new-tokens。
 DEFAULT_GENERATION_MAX_LENGTH = 200
 # 重复惩罚系数，1.0 表示不惩罚。
 DEFAULT_GENERATION_REPETITION_PENALTY = 1.1

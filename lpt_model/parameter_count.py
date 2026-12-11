@@ -54,33 +54,6 @@ def _swiglu_intermediate_size(hidden_size):
     return ((intermediate_size + 255) // 256) * 256
 
 
-def _resolve_layer_interval(layer_policy, default_interval=None):
-    """解析 all/every_N 层策略中的启用间隔。"""
-    policy = str(layer_policy)
-    if policy == "all_layers":
-        return 1
-    if policy == "every_n_layers":
-        return default_interval
-    if policy.startswith("every_") and policy.endswith("_layers"):
-        raw_interval = policy.removeprefix("every_").removesuffix("_layers")
-        if raw_interval.isdigit():
-            return int(raw_interval)
-    return None
-
-
-def _count_enabled_layers(num_layers, layer_policy, *, default_interval=None):
-    """按间隔策略估算启用层数；selected_layers 由专门逻辑处理。"""
-    policy = str(layer_policy)
-    if policy in {"disabled", "selected_layers"}:
-        return 0
-    interval = _resolve_layer_interval(policy, default_interval=default_interval)
-    if interval is None:
-        return 0
-    if interval <= 0:
-        raise ValueError("启用层 interval 必须为正整数。")
-    return (int(num_layers) + interval - 1) // interval
-
-
 def _enabled_retnet_layer_indices(config):
     """返回实际启用 RetNetAssist 的层号。"""
     return tuple(
@@ -93,8 +66,6 @@ def _enabled_retnet_layer_indices(config):
 def _retnet_group_ids(config, layer_indices):
     """把启用层号映射成 RetNet group id 集合。"""
     group_size = int(config.retnet_sharing_group_size)
-    if group_size <= 0:
-        raise ValueError("retnet_sharing_group_size 必须为正整数。")
     return tuple(sorted({int(layer_index) // group_size for layer_index in layer_indices}))
 
 
@@ -134,6 +105,7 @@ def estimate_moe_aware_parameter_counts(
     - experts 物理参数按全部 experts 计入。
     - active_params_per_token 只按 top_k 计入激活 expert。
     - embedding 与 lm_head 当前按 tied weight 计一次。
+    - mHC 路由参数按每个物理 block 的共享参数计入。
     """
     model_config = config if isinstance(config, ModelConfig) else ModelConfig.from_dict(config)
     hidden_size = int(model_config.hidden_size)
@@ -194,12 +166,24 @@ def estimate_moe_aware_parameter_counts(
     xlstm_core_params = xlstm_enabled_layers * xlstm_core_params_per_layer
     xlstm_adapter_params = xlstm_enabled_layers * xlstm_adapter_params_per_layer
 
+    # mHC 路由参数按每个物理 block 独立持有，属于模型本体的共享参数。
+    # 每个 Attention/FFN 各有一组投影、偏置和三个 scale 参数。
+    mhc_params_per_layer = 0
+    if model_config.mhc_enabled:
+        mhc_mult = int(model_config.mhc_mult)
+        mhc_mix_size = (2 + mhc_mult) * mhc_mult
+        mhc_projection_params = mhc_mix_size * (mhc_mult * hidden_size)
+        mhc_scalar_params = mhc_mix_size + 3
+        mhc_params_per_layer = 2 * (mhc_projection_params + mhc_scalar_params)
+    mhc_params = num_layers * mhc_params_per_layer
+
     shared_params = (
         embedding_params
         + attention_params
         + dense_norm_params
         + retnet_core_params
         + xlstm_core_params
+        + mhc_params
     )
     adapter_params = (
         retnet_adapter_params
@@ -224,6 +208,7 @@ def estimate_moe_aware_parameter_counts(
         "moe_router": router_params,
         "xlstm_memory_core": xlstm_core_params,
         "xlstm_memory_adapter": xlstm_adapter_params,
+        "mhc_hyperconnections": mhc_params,
     }
     active_module_breakdown = {
         **module_breakdown,

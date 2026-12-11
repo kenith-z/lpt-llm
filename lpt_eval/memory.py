@@ -9,6 +9,7 @@ import torch
 
 from lpt_config import MemoryEvalConfig
 from lpt_config.profiles import LPT_V2_MEMORY_PROFILE, build_lpt_v2_profile_config
+from lpt_inference.request import decode, prefill
 from lpt_model import LPTV2, load_lpt_v2_checkpoint
 
 from .utils import build_deterministic_input, dtype_name, resolve_eval_device, resolve_eval_dtype, set_eval_seed
@@ -130,15 +131,15 @@ def run_lpt_v2_memory_assist_report(
         device=target_device,
     )
     with torch.no_grad():
-        memory_logits, memory_states = memory_model.prefill(input_ids, request_id="memory-report")
-        eval_logits, eval_states = eval_switch_model.prefill(input_ids, request_id="memory-report-eval")
-        decode_logits, decode_states = memory_model.decode(
+        memory_logits, memory_states = prefill(memory_model, input_ids, request_id="memory-report")
+        eval_logits, eval_states = prefill(eval_switch_model, input_ids, request_id="memory-report-eval")
+        decode_logits, decode_states = decode(memory_model,
             torch.tensor([[7]], dtype=torch.long, device=target_device),
             attention_mask=torch.ones(1, sequence_length + 1, dtype=torch.long, device=target_device),
             layer_states=memory_states,
             request_id="memory-report",
         )
-        _boundary_logits, boundary_states = memory_model.decode(
+        _boundary_logits, boundary_states = decode(memory_model,
             torch.tensor([[8]], dtype=torch.long, device=target_device),
             attention_mask=torch.ones(1, sequence_length + 2, dtype=torch.long, device=target_device),
             layer_states=decode_states,
@@ -146,13 +147,13 @@ def run_lpt_v2_memory_assist_report(
             request_id="memory-report",
         )
         # 后续两步分别覆盖 special token reset 与 session_event reset，验证三类触发源。
-        _special_logits, special_states = memory_model.decode(
+        _special_logits, special_states = decode(memory_model,
             torch.tensor([[vocabulary_size - 1]], dtype=torch.long, device=target_device),
             attention_mask=torch.ones(1, sequence_length + 3, dtype=torch.long, device=target_device),
             layer_states=boundary_states,
             request_id="memory-report",
         )
-        _session_logits, session_states = memory_model.decode(
+        _session_logits, session_states = decode(memory_model,
             torch.tensor([[9]], dtype=torch.long, device=target_device),
             attention_mask=torch.ones(1, sequence_length + 4, dtype=torch.long, device=target_device),
             layer_states=special_states,

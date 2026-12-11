@@ -6,7 +6,6 @@ from argparse import ArgumentParser
 from pathlib import Path
 
 from lpt_config import GlobalConfig, TextPretrainingConfig
-from lpt_config.constants import DEFAULT_OPTIMIZER_TYPE, DEFAULT_GRADIENT_CHECKPOINTING
 from lpt_inference import display_model_parameter_summary
 from lpt_data.cache import TokenCache
 from lpt_data.io import (
@@ -15,11 +14,15 @@ from lpt_data.io import (
     resolve_manifest_dataset_path,
 )
 from lpt_data.token_cache_dataset import (
+    CACHE_MIN_TOKENS,
+    CACHE_DROP_SHORT,
     TokenCacheManifestDataset,
+    ResumeCacheConflict,
+    _cache_is_compatible,
     cache_subdir_name,
     ensure_manifest_token_cache,
 )
-from lpt_model import LPTV2
+from lpt_training.train import _hash_dataset_content
 from lpt_training import (
     TrainingRunConfig,
     load_data_progress,
@@ -28,6 +31,7 @@ from lpt_training import (
 )
 
 from .common import (
+    consumed_cache_paths,
     add_longrope2_training_arguments,
     add_training_arguments,
     build_local_tokenizer,
@@ -39,7 +43,6 @@ from .common import (
     load_checkpoint_model,
     load_dataset_from_manifest,
     load_eval_dataset,
-    load_state_dict_weights,
     merge_training_args_with_recipe,
     apply_longrope2_runtime_overrides,
 )
@@ -66,27 +69,22 @@ def resolve_text_pretrain_resume_checkpoint():
     return resolve_latest_training_checkpoint(checkpoint_root, lora_mode=False)
 
 
-def load_text_pretrained_model_for_inference(execution_config=None, *, device="auto", dtype="auto"):
+def load_text_pretrained_model_for_inference(execution_config=None, *, device="auto", dtype="auto", inference_config=None):
     """加载 text_pretrain 模型用于推理。"""
+    from lpt_inference import load_model_for_inference
+
     tokenizer = build_local_tokenizer()
     checkpoint_path = find_existing_model_checkpoint(
         resolve_text_pretrain_inference_weight_path().with_name("model_checkpoint.pt"),
         resolve_text_pretrain_checkpoint_root(),
     )
-    if checkpoint_path is not None:
-        model = load_checkpoint_model(checkpoint_path, device=device, dtype=dtype, strict=True)
-    else:
-        config = build_workflow_model_config(
-            merge_training_args_with_recipe(None, TEXT_PRETRAIN_RECIPE),
-        )
-        model = instantiate_model(len(tokenizer), config, device=device, dtype=dtype)
-        weight_path = resolve_text_pretrain_inference_weight_path()
-        if not weight_path.exists():
-            raise FileNotFoundError(f"未找到 text_pretrain 推理权重: {weight_path}")
-        load_state_dict_weights(model, weight_path)
+    if checkpoint_path is None:
+        raise FileNotFoundError("未找到 text_pretrain 推理 checkpoint，请先运行 main-pretrain.py。")
+    model = load_model_for_inference(checkpoint_path, device=device, dtype=dtype, inference_config=inference_config)
     from .common import apply_execution_plan_for_inference
 
     model = apply_execution_plan_for_inference(model, execution_config)
+    model.eval()
     return model, tokenizer
 
 
@@ -104,6 +102,7 @@ def train_text_pretrained_model(
         None if args.no_resume else resolve_text_pretrain_resume_checkpoint()
     )
     completed_entries = {}
+    data_progress = None
     if (
         resume_checkpoint is not None
         and getattr(args, "token_cache_enabled", False)
@@ -115,6 +114,8 @@ def train_text_pretrained_model(
             data_progress,
             args.token_cache_dir,
             target_epochs=args.epochs,
+            tokenizer=tokenizer,
+            max_sequence_length=args.train_max_sequence_length,
         )
         if _all_manifest_entries_completed(manifest_path, completed_entries):
             if getattr(args, "build_cache_only", False):
@@ -128,13 +129,14 @@ def train_text_pretrained_model(
         tokenizer,
         args,
         completed_entries=completed_entries,
+        consumed_paths=consumed_cache_paths(data_progress),
     )
     if getattr(args, "build_cache_only", False):
         print("--build-cache-only：token cache 已就绪，跳过模型与训练。")
         return None, tokenizer, None
-    eval_dataset = load_eval_dataset(eval_manifest_path, expected_types={"text"})
+    eval_dataset = load_eval_dataset(eval_manifest_path, expected_types={"text"}) if args.eval_interval else None
     checkpoint_file = None if resume_checkpoint is None else resume_checkpoint / "model.pt"
-    if checkpoint_file is not None and checkpoint_file.exists():
+    if checkpoint_file is not None:
         # 续训优先恢复 latest/step checkpoint 内的完整 ModelConfig 和权重。
         model = load_checkpoint_model(checkpoint_file, device=args.device, dtype=args.dtype, strict=True)
     else:
@@ -142,12 +144,14 @@ def train_text_pretrained_model(
         config = build_workflow_model_config(args)
         model = instantiate_model(len(tokenizer), config, device=args.device, dtype=args.dtype)
     display_model_parameter_summary(model)
-    print(f"tokenizer={build_tokenizer_metadata(tokenizer)}")
+    tokenizer_metadata = build_tokenizer_metadata(tokenizer)
+    print(f"tokenizer={tokenizer_metadata}")
     trainer_state = train(
         model,
         tokenizer,
         dataset,
         config=TrainingRunConfig(
+            optimization_config=args.optimization_config,
             training_stage="text_pretrain",
             artifact_dir=TEXT_PRETRAIN_ARTIFACT_DIR,
             checkpoint_dir=resolve_text_pretrain_checkpoint_root(),
@@ -157,8 +161,8 @@ def train_text_pretrained_model(
             max_steps=args.max_steps,
             learning_rate=args.learning_rate,
             weight_decay=args.weight_decay,
-            optimizer_type=getattr(args, "optimizer_type", DEFAULT_OPTIMIZER_TYPE),
-            gradient_checkpointing=getattr(args, "gradient_checkpointing", DEFAULT_GRADIENT_CHECKPOINTING),
+            optimizer_type=args.optimizer_type,
+            gradient_checkpointing=args.gradient_checkpointing,
             gradient_accumulation_steps=args.gradient_accumulation_steps,
             max_grad_norm=args.max_grad_norm,
             lm_loss_chunk_tokens=args.lm_loss_chunk_tokens,
@@ -196,7 +200,7 @@ def train_text_pretrained_model(
             eval_manifest=eval_manifest_path,
             longrope2_window_lengths=args.longrope2_window_lengths,
             longrope2_window_weights=args.longrope2_window_weights,
-            tokenizer_metadata=build_tokenizer_metadata(tokenizer),
+            tokenizer_metadata=tokenizer_metadata,
             run_id=args.run_id,
             tensorboard_enabled=not args.no_tensorboard,
         ),
@@ -205,22 +209,14 @@ def train_text_pretrained_model(
     return model, tokenizer, trainer_state
 
 
-def _count_jsonl_lines(path):
-    """轻量统计 JSONL 非空行数，不解析 JSON，用于无 cache 时的条数校验。"""
-    count = 0
-    with Path(path).open("r", encoding="utf-8") as handle:
-        for raw_line in handle:
-            if raw_line.strip():
-                count += 1
-    return count
-
-
 def _collect_completed_entry_meta(
     manifest_path,
     data_progress,
     cache_dir,
     *,
     target_epochs,
+    tokenizer,
+    max_sequence_length,
 ):
     """收集已完成训练且源文件未变动的 entry_key -> source_record_count。
 
@@ -229,7 +225,7 @@ def _collect_completed_entry_meta(
 
     * 存在进度记录且 ``completed_epochs >= target_epochs``、样本数达标；
     * 数据未变动：已有 per-file cache 时校验源文件指纹（mtime/size/头尾
-      sha256）；没有 cache 时用轻量非空行计数与进度记录的条数对比。
+      sha256）；没有 cache 时核对源文件内容摘要及记录数。
 
     返回的条目可以安全跳过 cache 构建和训练；若用户改了 weight 或
     sample_limit，训练循环后续的进度校验会给出明确错误，不会静默错位。
@@ -271,20 +267,25 @@ def _collect_completed_entry_meta(
         if source_record_count < 0:
             continue
 
-        # 源文件条数/内容变动时，cache 指纹会失配；失配则不能安全跳过。
+        if progress.get("weight") != float(entry.get("weight", 1.0)) or progress.get("sample_limit") != entry.get("sample_limit"):
+            continue
         cache_sub = cache_root / cache_subdir_name(resolved_path)
         if cache_sub.is_dir():
             try:
-                cache = TokenCache(cache_sub)
-            except Exception:
-                cache = None
-            if cache is None or not cache.fingerprint_matches([resolved_path]):
-                # cache 失配说明源文件已变动，交给正常构建流程重建。
+                with TokenCache(cache_sub) as cache:
+                    if not _cache_is_compatible(
+                        cache, [resolved_path], tokenizer=tokenizer, expected_types={"text"},
+                        max_sequence_length=max_sequence_length, min_tokens=CACHE_MIN_TOKENS,
+                        drop_short=CACHE_DROP_SHORT,
+                    ):
+                        continue
+                    current = (len(cache), TokenCacheManifestDataset._cache_fingerprint(cache))
+            except (OSError, ValueError, TypeError, KeyError):
                 continue
         else:
-            # 没有 cache 时只能对比轻量行数；行数不一致视为数据变动。
-            if _count_jsonl_lines(resolved_path) != source_record_count:
-                continue
+            current = _hash_dataset_content(resolved_path)
+        if current != (source_record_count, progress.get("source_content_hash")):
+            continue
         result[entry_key] = source_record_count
     return result
 
@@ -340,6 +341,7 @@ def load_text_pretrain_dataset(
     args,
     *,
     completed_entries=None,
+    consumed_paths=(),
 ):
     """优先从离线 token cache 构造训练数据集，失败时回退 JSONL 流式。
 
@@ -360,6 +362,7 @@ def load_text_pretrain_dataset(
                     max_sequence_length=args.train_max_sequence_length,
                     num_workers=args.data_reader_num_workers,
                     chunk_bytes=args.data_reader_chunk_bytes,
+                    consumed_paths=consumed_paths,
                     skip_paths=_completed_dataset_paths(
                         manifest_path,
                         completed_entries,
@@ -384,6 +387,8 @@ def load_text_pretrain_dataset(
                 print(f"types={dataset.summary_types}")
                 print(f"sources={dataset.summary_sources}")
                 return dataset, cache_dir
+            except ResumeCacheConflict:
+                raise
             except Exception as exc:
                 # cache 构建失败（磁盘不足、tokenizer 不可 pickle 等）时
                 # 回退到原 JSONL 流式路径，训练不被缓存依赖阻塞。

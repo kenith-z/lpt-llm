@@ -6,7 +6,6 @@ from argparse import ArgumentParser
 from pathlib import Path
 
 from lpt_config import ChatLoRATrainingConfig, VALID_LORA_BASE_SOURCES
-from lpt_config.constants import DEFAULT_OPTIMIZER_TYPE, DEFAULT_GRADIENT_CHECKPOINTING
 from lpt_inference import display_model_parameter_summary
 from lpt_lora import (
     LoRAConfig,
@@ -81,8 +80,10 @@ def resolve_chat_lora_resume_checkpoint(base_source):
     return resolve_latest_training_checkpoint(checkpoint_root, lora_mode=True)
 
 
-def load_chat_lora_model_for_inference(base_source="text_pretrain", execution_config=None, *, device="auto", dtype="auto"):
+def load_chat_lora_model_for_inference(base_source="text_pretrain", execution_config=None, *, device="auto", dtype="auto", inference_config=None):
     """加载基座 + LoRA adapter 用于推理。"""
+    from lpt_inference import load_model_for_inference
+
     tokenizer = build_local_tokenizer()
     base_checkpoint = resolve_lora_base_initial_checkpoint(base_source)
     if base_checkpoint is None:
@@ -90,12 +91,13 @@ def load_chat_lora_model_for_inference(base_source="text_pretrain", execution_co
     adapter_path = _resolve_chat_lora_adapter_path(base_source)
     if not adapter_path.exists():
         raise FileNotFoundError(f"未找到 LoRA adapter 权重: {adapter_path}")
-    model = load_checkpoint_model(base_checkpoint, device=device, dtype=dtype, strict=True)
+    model = load_model_for_inference(base_checkpoint, device=device, dtype=dtype, inference_config=inference_config)
     attach_lora_adapters(model, load_lora_adapter_config(adapter_path))
     load_lora_adapter_state(model, adapter_path, strict=True)
     from .common import apply_execution_plan_for_inference
 
     model = apply_execution_plan_for_inference(model, execution_config)
+    model.eval()
     return model, tokenizer
 
 
@@ -151,12 +153,14 @@ def finetune_chat_with_lora(
     display_model_parameter_summary(model)
     print(f"LoRA 基座={base_source}")
     print(f"LoRA 配置={lora_config.to_dict()}")
-    print(f"tokenizer={build_tokenizer_metadata(tokenizer)}")
+    tokenizer_metadata = build_tokenizer_metadata(tokenizer)
+    print(f"tokenizer={tokenizer_metadata}")
     trainer_state = train(
         model,
         tokenizer,
         dataset,
         config=TrainingRunConfig(
+            optimization_config=args.optimization_config,
             training_stage="chat_lora",
             artifact_dir=_resolve_chat_lora_artifact_dir(base_source),
             checkpoint_dir=_resolve_chat_lora_checkpoint_root(base_source),
@@ -166,8 +170,8 @@ def finetune_chat_with_lora(
             max_steps=args.max_steps,
             learning_rate=args.learning_rate,
             weight_decay=args.weight_decay,
-            optimizer_type=getattr(args, "optimizer_type", DEFAULT_OPTIMIZER_TYPE),
-            gradient_checkpointing=getattr(args, "gradient_checkpointing", DEFAULT_GRADIENT_CHECKPOINTING),
+            optimizer_type=args.optimizer_type,
+            gradient_checkpointing=args.gradient_checkpointing,
             gradient_accumulation_steps=args.gradient_accumulation_steps,
             max_grad_norm=args.max_grad_norm,
             lm_loss_chunk_tokens=args.lm_loss_chunk_tokens,
@@ -207,7 +211,7 @@ def finetune_chat_with_lora(
             lora_mode=True,
             longrope2_window_lengths=args.longrope2_window_lengths,
             longrope2_window_weights=args.longrope2_window_weights,
-            tokenizer_metadata=build_tokenizer_metadata(tokenizer),
+            tokenizer_metadata=tokenizer_metadata,
             run_id=args.run_id,
             tensorboard_enabled=not args.no_tensorboard,
         ),
