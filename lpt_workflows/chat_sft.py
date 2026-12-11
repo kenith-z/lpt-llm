@@ -6,22 +6,26 @@ from argparse import ArgumentParser
 from pathlib import Path
 
 from lpt_config import ChatSFTTrainingConfig
-from lpt_inference import display_model_parameter_summary
+from lpt_eval.model_summary import display_model_parameter_summary
 from lpt_training import TrainingRunConfig, resolve_latest_training_checkpoint, train
 
-from .common import (
+from .options import (
     add_longrope2_training_arguments,
     add_training_arguments,
-    build_local_tokenizer,
     build_longrope2_options_from_args,
+    merge_training_args_with_recipe,
+)
+from .data import (
+    build_local_tokenizer,
     build_tokenizer_metadata,
+    load_chat_training_dataset,
+    load_eval_dataset,
+)
+from .model_setup import (
     build_workflow_model_config,
     find_existing_model_checkpoint,
     instantiate_model,
     load_checkpoint_model,
-    load_chat_training_dataset,
-    load_eval_dataset,
-    merge_training_args_with_recipe,
     apply_longrope2_runtime_overrides,
 )
 from .text_pretrain import (
@@ -72,7 +76,7 @@ def load_chat_sft_model_for_inference(execution_config=None, *, device="auto", d
         model = load_model_for_inference(checkpoint_path, device=device, dtype=dtype, inference_config=inference_config)
     else:
         raise FileNotFoundError("未找到 chat_sft 推理 checkpoint，请先运行 main-sft.py。")
-    from .common import apply_execution_plan_for_inference
+    from .model_setup import apply_execution_plan_for_inference
 
     model = apply_execution_plan_for_inference(model, execution_config)
     model.eval()

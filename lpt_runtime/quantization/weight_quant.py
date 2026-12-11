@@ -161,7 +161,7 @@ def quantize_model_weights(
 
     推荐使用：
     - 对于完整模型替换：使用 lpt_model.quantized_linear.replace_linear_with_quantized
-    - 对于 QAT 训练：使用 lpt_runtime.quantization.qat.replace_linear_with_qat
+    - 对于 QAT 训练：使用 lpt_training.quantization.qat.replace_linear_with_qat
 
     此函数保留用于：
     - 单独量化权重张量（不替换模块）

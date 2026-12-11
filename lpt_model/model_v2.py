@@ -2684,7 +2684,7 @@ class LPTV2(nn.Module):
         if all_hidden_states is not None:
             result['hidden_states'] = tuple(all_hidden_states)
         if loss_chunk_tokens is not None:
-            from .training_loss import compute_training_losses
+            from lpt_training.losses import compute_training_losses
 
             result['loss_dict'] = compute_training_losses(
                 self.lm_head, normalized_states, labels, chunk_tokens=loss_chunk_tokens,
@@ -2702,7 +2702,7 @@ class LPTV2(nn.Module):
         # MTP: 计算 draft loss 和 confidence loss（训练时）
         loss_dict = {}
         if target_layer_hidden_states:
-            from .dspark_mtp import compute_draft_loss, compute_confidence_loss
+            from lpt_training.mtp_loss import compute_draft_loss, compute_confidence_loss
 
             # 1. Draft loss
             draft_logits_list = self.markov_head(target_layer_hidden_states)

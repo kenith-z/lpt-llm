@@ -9,6 +9,15 @@ from .train import (
     resolve_latest_training_checkpoint,
     train,
 )
+from .losses import compute_training_losses
+from .mtp_loss import compute_confidence_loss, compute_draft_loss
+from .quantization.qat import (
+    FakeQuantize,
+    QATLinear,
+    disable_qat_for_model,
+    enable_qat_for_model,
+    replace_linear_with_qat,
+)
 
 __all__ = [
     "TrainingRunConfig",
@@ -18,4 +27,12 @@ __all__ = [
     "load_trainer_state",
     "resolve_latest_training_checkpoint",
     "train",
+    "compute_training_losses",
+    "compute_draft_loss",
+    "compute_confidence_loss",
+    "FakeQuantize",
+    "QATLinear",
+    "replace_linear_with_qat",
+    "enable_qat_for_model",
+    "disable_qat_for_model",
 ]

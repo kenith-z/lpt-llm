@@ -1,4 +1,4 @@
-"""LPT v2 推理与 checkpoint 展示工具。"""
+"""LPT v2 模型与 checkpoint 摘要展示。"""
 
 from __future__ import annotations
 

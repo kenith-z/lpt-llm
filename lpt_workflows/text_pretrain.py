@@ -6,7 +6,7 @@ from argparse import ArgumentParser
 from pathlib import Path
 
 from lpt_config import GlobalConfig, TextPretrainingConfig
-from lpt_inference import display_model_parameter_summary
+from lpt_eval.model_summary import display_model_parameter_summary
 from lpt_data.cache import TokenCache
 from lpt_data.io import (
     entry_progress_key,
@@ -30,20 +30,24 @@ from lpt_training import (
     train,
 )
 
-from .common import (
+from .data import (
     consumed_cache_paths,
+    build_local_tokenizer,
+    build_tokenizer_metadata,
+    load_dataset_from_manifest,
+    load_eval_dataset,
+)
+from .options import (
     add_longrope2_training_arguments,
     add_training_arguments,
-    build_local_tokenizer,
     build_longrope2_options_from_args,
-    build_tokenizer_metadata,
+    merge_training_args_with_recipe,
+)
+from .model_setup import (
     build_workflow_model_config,
     find_existing_model_checkpoint,
     instantiate_model,
     load_checkpoint_model,
-    load_dataset_from_manifest,
-    load_eval_dataset,
-    merge_training_args_with_recipe,
     apply_longrope2_runtime_overrides,
 )
 
@@ -81,7 +85,7 @@ def load_text_pretrained_model_for_inference(execution_config=None, *, device="a
     if checkpoint_path is None:
         raise FileNotFoundError("未找到 text_pretrain 推理 checkpoint，请先运行 main-pretrain.py。")
     model = load_model_for_inference(checkpoint_path, device=device, dtype=dtype, inference_config=inference_config)
-    from .common import apply_execution_plan_for_inference
+    from .model_setup import apply_execution_plan_for_inference
 
     model = apply_execution_plan_for_inference(model, execution_config)
     model.eval()

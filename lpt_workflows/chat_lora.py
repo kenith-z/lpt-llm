@@ -6,7 +6,7 @@ from argparse import ArgumentParser
 from pathlib import Path
 
 from lpt_config import ChatLoRATrainingConfig, VALID_LORA_BASE_SOURCES
-from lpt_inference import display_model_parameter_summary
+from lpt_eval.model_summary import display_model_parameter_summary
 from lpt_lora import (
     LoRAConfig,
     attach_lora_adapters,
@@ -19,17 +19,21 @@ from .chat_sft import (
     resolve_chat_sft_checkpoint_root,
     resolve_chat_sft_inference_weight_path,
 )
-from .common import (
+from .options import (
     add_longrope2_training_arguments,
     add_training_arguments,
-    build_local_tokenizer,
     build_longrope2_options_from_args,
-    build_tokenizer_metadata,
-    find_existing_model_checkpoint,
-    load_chat_training_dataset,
-    load_checkpoint_model,
-    load_eval_dataset,
     merge_training_args_with_recipe,
+)
+from .data import (
+    build_local_tokenizer,
+    build_tokenizer_metadata,
+    load_chat_training_dataset,
+    load_eval_dataset,
+)
+from .model_setup import (
+    find_existing_model_checkpoint,
+    load_checkpoint_model,
     apply_longrope2_runtime_overrides,
 )
 from .text_pretrain import (
@@ -94,7 +98,7 @@ def load_chat_lora_model_for_inference(base_source="text_pretrain", execution_co
     model = load_model_for_inference(base_checkpoint, device=device, dtype=dtype, inference_config=inference_config)
     attach_lora_adapters(model, load_lora_adapter_config(adapter_path))
     load_lora_adapter_state(model, adapter_path, strict=True)
-    from .common import apply_execution_plan_for_inference
+    from .model_setup import apply_execution_plan_for_inference
 
     model = apply_execution_plan_for_inference(model, execution_config)
     model.eval()

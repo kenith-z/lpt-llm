@@ -2426,7 +2426,7 @@ def train(
     model.train()
 
     if config.optimization_config.qat_enabled:
-        from lpt_runtime.quantization.qat import replace_linear_with_qat
+        from lpt_training.quantization.qat import replace_linear_with_qat
 
         replace_linear_with_qat(model, qat_enabled=False, weight_dtype="fp8")
 
@@ -2597,7 +2597,7 @@ def train(
             padded_tokens = packed_rows * sequence_length
             attention_token_square = packed_rows * sequence_length * sequence_length
             if config.optimization_config.qat_enabled:
-                from lpt_runtime.quantization.qat import QATLinear
+                from lpt_training.quantization.qat import QATLinear
 
                 qat_active = bool(
                     config.optimization_config.qat_fake_quant
