@@ -11,6 +11,7 @@ from lpt_config import BaselineEvalConfig
 from lpt_config.profiles import build_lpt_v2_profile_config, parse_profile_list
 from lpt_inference.request import decode, prefill
 from lpt_model import LPTV2
+from lpt_runtime import MLA_ATTENTION_BACKEND
 
 from .utils import (
     build_deterministic_input,
@@ -44,10 +45,6 @@ class BaselineProfileResult:
     paged_kv_bytes: int | None = None
     retnet_token_count: int | None = None
     xlstm_token_count: int | None = None
-    router_entropy: float | None = None
-    load_balance_loss: float | None = None
-    router_z_loss: float | None = None
-    expert_count_sum: int | None = None
     error: str | None = None
 
     def to_dict(self):
@@ -68,10 +65,6 @@ class BaselineProfileResult:
             "paged_kv_bytes": self.paged_kv_bytes,
             "retnet_token_count": self.retnet_token_count,
             "xlstm_token_count": self.xlstm_token_count,
-            "router_entropy": self.router_entropy,
-            "load_balance_loss": self.load_balance_loss,
-            "router_z_loss": self.router_z_loss,
-            "expert_count_sum": self.expert_count_sum,
             "error": self.error,
         }
 
@@ -119,13 +112,13 @@ class BaselineReport:
             f"- dtype: `{self.dtype}`",
             f"- sequence_length: `{self.sequence_length}`",
             "",
-            "| profile | status | backend | cache | loss | ppl | pages | retnet_tokens | xlstm_tokens | router_entropy |",
-            "|---|---:|---|---|---:|---:|---:|---:|---:|---:|",
+            "| profile | status | backend | cache | loss | ppl | pages | retnet_tokens | xlstm_tokens |",
+            "|---|---:|---|---|---:|---:|---:|---:|---:|",
         ]
         for result in self.results:
             status = "ok" if result.success else "failed"
             lines.append(
-                "| {profile} | {status} | {backend} | {cache} | {loss} | {ppl} | {pages} | {ret} | {mem} | {entropy} |".format(
+                "| {profile} | {status} | {backend} | {cache} | {loss} | {ppl} | {pages} | {ret} | {mem} |".format(
                     profile=result.profile,
                     status=status,
                     backend=result.selected_backend or "",
@@ -135,14 +128,13 @@ class BaselineReport:
                     pages="" if result.paged_kv_pages is None else result.paged_kv_pages,
                     ret="" if result.retnet_token_count is None else result.retnet_token_count,
                     mem="" if result.xlstm_token_count is None else result.xlstm_token_count,
-                    entropy="" if result.router_entropy is None else f"{result.router_entropy:.4f}",
                 )
             )
         return "\n".join(lines) + "\n"
 
 
 def _summarize_states(states):
-    """从 layer states 中抽取 RetNet/xLSTM/MoE 观测指标。"""
+    """从层状态中抽取 RetNet 和 xLSTM 的观测指标。"""
     first_state = states[0]
     retnet_token_count = None
     if first_state.retnet_assist is not None:
@@ -150,14 +142,9 @@ def _summarize_states(states):
     xlstm_token_count = None
     if first_state.xlstm_memory is not None:
         xlstm_token_count = int(first_state.xlstm_memory.token_count)
-    moe_state = first_state.moe
     return {
         "retnet_token_count": retnet_token_count,
         "xlstm_token_count": xlstm_token_count,
-        "router_entropy": None if moe_state is None else moe_state.router_entropy,
-        "load_balance_loss": None if moe_state is None else moe_state.load_balance_loss,
-        "router_z_loss": None if moe_state is None else moe_state.router_z_loss,
-        "expert_count_sum": None if moe_state is None else int(sum(moe_state.expert_token_counts)),
     }
 
 
@@ -173,7 +160,7 @@ def run_lpt_v2_baselines(
     dtype=DEFAULT_BASELINE_EVAL_CONFIG.dtype,
     seed=DEFAULT_BASELINE_EVAL_CONFIG.seed,
 ):
-    """运行 6 个 LPT v2 profile 基线并返回报告对象。"""
+    """运行指定的 LPT v2 profile 基线并返回报告对象。"""
     target_device = resolve_eval_device(device)
     target_dtype = resolve_eval_dtype(dtype, device=target_device)
     profile_names = parse_profile_list(profiles)
@@ -229,7 +216,7 @@ def run_lpt_v2_baselines(
                     profile=profile,
                     success=True,
                     elapsed_ms=(perf_counter() - start_time) * 1000.0,
-                    selected_backend=model.layers[0].attention_mixer.backend_decision.selected_backend,
+                    selected_backend=MLA_ATTENTION_BACKEND,
                     cache_backend=config.cache_backend,
                     retnet_enabled=config.retnet_assist_enabled,
                     xlstm_enabled=config.xlstm_memory_enabled,

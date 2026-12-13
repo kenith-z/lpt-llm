@@ -6,6 +6,14 @@ from dataclasses import asdict, dataclass
 import json
 from pathlib import Path
 
+from .constants import (
+    LPT_V2_DEV_TINY_PRESET,
+    LPT_V2_1B_PRESET,
+    LPT_V2_3B_PRESET,
+    LPT_V2_6B_PRESET,
+    LPT_V2_9B_PRESET,
+)
+
 
 @dataclass(frozen=True)
 class InferenceOptimizationConfig:
@@ -72,10 +80,10 @@ INFERENCE_OPT_LARGE = InferenceOptimizationConfig(sspu_segment_size=4096)
 def get_inference_optimization_preset(model_size_preset: str) -> InferenceOptimizationConfig:
     """按结构规格选择独立策略，未知规格明确报错。"""
     presets = {
-        "lpt_v2_dev_tiny": INFERENCE_OPT_DEV_TINY,
-        "lpt_v2_small": INFERENCE_OPT_SMALL,
-        "lpt_v2_small_base": INFERENCE_OPT_BASE,
-        "lpt_v2_base": INFERENCE_OPT_BASE,
-        "lpt_v2_large": INFERENCE_OPT_LARGE,
+        LPT_V2_DEV_TINY_PRESET: INFERENCE_OPT_DEV_TINY,
+        LPT_V2_1B_PRESET: INFERENCE_OPT_SMALL,
+        LPT_V2_3B_PRESET: INFERENCE_OPT_BASE,
+        LPT_V2_6B_PRESET: INFERENCE_OPT_BASE,
+        LPT_V2_9B_PRESET: INFERENCE_OPT_LARGE,
     }
     return presets[model_size_preset]

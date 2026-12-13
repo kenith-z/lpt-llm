@@ -14,7 +14,7 @@ from lpt_config import (
     DEFAULT_LORA_RANK,
     DEFAULT_LORA_TARGET_MODULES,
 )
-from lpt_model import LocalAttentionMixerV2
+from lpt_model import MLALocalAttentionMixer
 from lpt_runtime.files import atomic_torch_save
 
 
@@ -116,8 +116,16 @@ def _replace_linear_layer(parent_module, attribute_name, config):
 def _iter_attention_mixers(model):
     """遍历 LPTV2 中可注入 LoRA 的 attention mixer。"""
     for module in model.modules():
-        if isinstance(module, LocalAttentionMixerV2):
+        if isinstance(module, MLALocalAttentionMixer):
             yield module
+
+
+def _lora_weights(model):
+    """只选取注入的 LoRA 权重，排除 RetNet 和 xLSTM 中的同名投影。"""
+    for name, module in model.named_modules():
+        if isinstance(module, LowRankLinearAdapter):
+            yield f"{name}.down_projection.weight", module.down_projection.weight
+            yield f"{name}.up_projection.weight", module.up_projection.weight
 
 
 def attach_lora_adapters(model, config=None):
@@ -131,12 +139,8 @@ def attach_lora_adapters(model, config=None):
             _replace_linear_layer(attention_mixer, attribute_name, lora_config)
             replaced_count += 1
 
-    for parameter_name, parameter in model.named_parameters():
-        # 只解冻 LoRA 新增的上下投影权重，冻结基座模型，保证 adapter-only checkpoint 语义清晰。
-        parameter.requires_grad = (
-            parameter_name.endswith("down_projection.weight")
-            or parameter_name.endswith("up_projection.weight")
-        )
+    for _, parameter in _lora_weights(model):
+        parameter.requires_grad = True
     setattr(model, "lora_config", lora_config)
     setattr(model, "lora_adapter_count", replaced_count)
     return model
@@ -144,10 +148,7 @@ def attach_lora_adapters(model, config=None):
 
 def collect_lora_adapter_state(model):
     """收集 LoRA 新增权重，避免把冻结基座写入 adapter checkpoint。"""
-    adapter_state = {}
-    for name, tensor in model.state_dict().items():
-        if name.endswith("down_projection.weight") or name.endswith("up_projection.weight"):
-            adapter_state[name] = tensor.detach().cpu()
+    adapter_state = {name: tensor.detach().cpu() for name, tensor in _lora_weights(model)}
     if not adapter_state:
         raise ValueError("模型中没有可保存的 LoRA adapter 权重。")
     return adapter_state
@@ -198,11 +199,8 @@ def load_lora_adapter_state(model, path, *, strict=True):
         raise ValueError("adapter checkpoint 缺少 adapter_state_dict。")
     incompatible = model.load_state_dict(adapter_state, strict=False)
     unexpected = tuple(incompatible.unexpected_keys)
-    missing_lora_keys = tuple(
-        key
-        for key in incompatible.missing_keys
-        if key.endswith("down_projection.weight") or key.endswith("up_projection.weight")
-    )
+    missing = set(incompatible.missing_keys)
+    missing_lora_keys = tuple(name for name, _ in _lora_weights(model) if name in missing)
     # 非 LoRA 基座权重缺失是预期现象；strict 只约束 adapter 权重和 unexpected key。
     if strict and (missing_lora_keys or unexpected):
         raise ValueError(

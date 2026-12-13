@@ -64,11 +64,11 @@ def _normalize_candidate_name(name):
 def _normalize_candidate_factors(model_config, factors):
     """候选因子按每对旋转维度提供一个值。"""
     values = tuple(float(value) for value in factors)
-    rotary_dims = model_config.rotary_head_dim // 2
+    rotary_dims = model_config.qk_rope_head_dim // 2
     if len(values) != rotary_dims:
         raise ValueError(
             "LongRoPE2 候选因子数量不匹配: "
-            f"{len(values)} != rotary_head_dim/2({rotary_dims})。"
+            f"{len(values)} != qk_rope_head_dim/2({rotary_dims})。"
         )
     if any(value <= 0 for value in values):
         raise ValueError("LongRoPE2 候选因子必须全部大于 0。")
@@ -110,7 +110,7 @@ class LongRoPE2FactorCandidate:
 
 def build_uniform_factor_candidate(name, factor, model_config, *, source="uniform"):
     """把单个缩放值应用到每对旋转维度。"""
-    rotary_dims = model_config.rotary_head_dim // 2
+    rotary_dims = model_config.qk_rope_head_dim // 2
     return LongRoPE2FactorCandidate(
         name=_normalize_candidate_name(name),
         long_factors=tuple(float(factor) for _ in range(rotary_dims)),

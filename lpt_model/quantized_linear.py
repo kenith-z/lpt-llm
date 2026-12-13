@@ -13,58 +13,6 @@ from typing import Optional
 from lpt_runtime.quantization.weight_quant import FP8WeightQuantizer, dequantize_fp8_weight
 
 
-class QuantizedExpertWeight(nn.Module):
-    """MoE 三维专家权重的 FP8 存储包装器。
-
-    专家权重不是 ``nn.Linear``，因此需要独立保存 FP8 张量和 scale，并在
-    grouped GEMM 调用前按目标设备和 dtype 反量化。
-    """
-
-    def __init__(self, weight_fp8, weight_scale, per_channel):
-        super().__init__()
-        self.register_buffer("weight_fp8", weight_fp8)
-        self.register_buffer("weight_scale", weight_scale.to(torch.float32))
-        self.per_channel = bool(per_channel)
-        self.original_shape = tuple(weight_fp8.shape)
-
-    @classmethod
-    def from_parameter(cls, parameter, per_channel=True):
-        quantizer = FP8WeightQuantizer(mode="static", per_channel=per_channel)
-        # 每个专家内部的每个输出通道是一行独立的线性权重。
-        rows = parameter.detach().flatten(0, 1)
-        fp8 = quantizer.quantize_weight(rows, "expert")
-        scale = quantizer.get_scale("expert")
-        if per_channel:
-            scale = scale.reshape(parameter.shape[:2])
-        return cls(fp8.reshape_as(parameter), scale, per_channel)
-
-    @property
-    def shape(self):
-        return self.original_shape
-
-    @property
-    def ndim(self):
-        return len(self.original_shape)
-
-    def dequantize(self, *, device=None, dtype=torch.bfloat16):
-        return dequantize_fp8_weight(self.weight_fp8, self.weight_scale, dtype, device=device)
-
-    def __getitem__(self, item):
-        return self.dequantize(dtype=torch.bfloat16)[item]
-
-    def to_tensor(self, *, device=None, dtype=torch.bfloat16):
-        return self.dequantize(device=device, dtype=dtype)
-
-    def _apply(self, fn, recurse=True):
-        """只迁移设备，保持 FP8 存储和 FP32 scale 的 dtype。"""
-        weight_fp8 = self.weight_fp8.clone()
-        weight_scale = self.weight_scale.clone()
-        super()._apply(fn, recurse=recurse)
-        self.weight_fp8 = weight_fp8.to(self.weight_fp8.device)
-        self.weight_scale = weight_scale.to(self.weight_scale.device, dtype=torch.float32)
-        return self
-
-
 class QuantizedLinear(nn.Module):
     """FP8 量化的线性层
 
@@ -287,7 +235,7 @@ def replace_linear_with_quantized(
     per_channel: bool = False,
     exclude_names: Optional[tuple[str, ...]] = None
 ) -> nn.Module:
-    """转换尚未量化的 Linear 和分组 MoE 专家，保留绑定的输出投影。
+    """转换尚未量化的线性层，保留与词嵌入绑定的输出投影。
 
     Args:
         model: 要处理的模型
@@ -334,18 +282,5 @@ def replace_linear_with_quantized(
                 per_channel=per_channel,
                 exclude_names=exclude_names
             )
-
-    # grouped MoE 使用独立 Parameter 保存 [expert, out, in] 权重，必须和
-    # Linear 一样纳入正式量化路径。仅处理明确的三组专家权重，避免改变其它状态。
-    for module in model.modules():
-        for weight_name in ("expert_w1", "expert_w2", "expert_w3"):
-            parameter = getattr(module, weight_name, None)
-            if isinstance(parameter, nn.Parameter):
-                # Parameter 注册槽位不能直接替换为 Module，先移除原注册项，
-                # 再由 setattr 注册量化权重子模块。
-                del module._parameters[weight_name]
-                setattr(module, weight_name, QuantizedExpertWeight.from_parameter(
-                    parameter, per_channel=per_channel
-                ))
 
     return model

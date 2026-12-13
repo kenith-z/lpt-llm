@@ -19,10 +19,12 @@ from lpt_config import (
     count_retnet_assist_enabled_layers,
     count_xlstm_memory_enabled_layers,
 )
+from lpt_runtime import MLA_ATTENTION_BACKEND
 from lpt_runtime.files import atomic_torch_save
 from lpt_runtime.sspu import SSPUAttention
 
 from .model_v2 import LPTV2
+from .quantized_linear import QuantizedLinear
 
 
 LPT_V2_CHECKPOINT_FORMAT = "lpt_v2_checkpoint"
@@ -39,19 +41,6 @@ class LoadedLPTV2Checkpoint:
     unexpected_keys: tuple[str, ...]
 
 
-def _layer_backend_decisions(model):
-    """收集每层 Attention 后端选择结果，便于报告和 checkpoint 审计。"""
-    decisions = []
-    for layer_index, layer in enumerate(model.layers):
-        mixer = layer.attention_mixer
-        if isinstance(mixer, SSPUAttention):
-            mixer = mixer.attention
-        decision = mixer.backend_decision.to_log_dict()
-        decision["layer_index"] = layer_index
-        decisions.append(decision)
-    return decisions
-
-
 def _state_schema_metadata(config):
     """生成 LayerStateV2 相关 schema 元数据。"""
     return {
@@ -59,7 +48,7 @@ def _state_schema_metadata(config):
         "attention_state": {
             "state_type": "attention_layer_state_v2",
             "cache_backend": config.cache_backend,
-            "kv_cache_scope": config.kv_cache_scope,
+            "kv_cache_scope": "local_real_tokens_only",
             "page_block_size": config.page_block_size,
         },
         "thinking_control": {
@@ -84,13 +73,6 @@ def _state_schema_metadata(config):
             "context_adapter_enabled": bool(config.retnet_context_adapter_enabled),
             "context_adapter_alpha": float(config.retnet_context_adapter_alpha),
         },
-        "moe_state": {
-            "state_type": "moe_layer_state",
-            "num_experts": config.moe_num_experts,
-            "top_k": config.moe_top_k,
-            "router_dtype": config.moe_router_dtype,
-            "expert_weight_layout": config.moe_expert_weight_layout,
-        },
         "xlstm_memory_state": {
             "state_type": "xlstm_memory_state",
             "enabled": config.xlstm_memory_enabled,
@@ -114,14 +96,10 @@ def build_lpt_v2_checkpoint_payload(model, *, extra_metadata=None):
     config = model.config
 
     runtime_metadata = {
-        "attention_backend": {
-            "policy": config.attention_backend_policy,
-            "priority": list(config.attention_backend_priority),
-            "decisions": _layer_backend_decisions(model),
-        },
+        "attention_backend": {"name": MLA_ATTENTION_BACKEND},
         "cache_backend": {
             "name": config.cache_backend,
-            "kv_cache_scope": config.kv_cache_scope,
+            "kv_cache_scope": "local_real_tokens_only",
             "paged_kv": model.paged_kv_cache.runtime_metadata(),
         },
         "state_schema": _state_schema_metadata(config),
@@ -143,28 +121,17 @@ def build_lpt_v2_checkpoint_payload(model, *, extra_metadata=None):
     quantized_modules = {
         checkpoint_name(name): {
             "type": module.__class__.__name__,
-            "per_channel": bool(getattr(module, "per_channel", False)),
-            "quant_mode": str(getattr(module, "quant_mode", "static")),
+            "per_channel": module.per_channel,
+            "quant_mode": module.quant_mode,
         }
         for name, module in model.named_modules()
-        if module.__class__.__name__ == "QuantizedLinear"
-    }
-    quantized_experts = {
-        checkpoint_name(name): {
-            "type": module.__class__.__name__,
-            "per_channel": bool(getattr(module, "per_channel", False)),
-        }
-        for name, module in model.named_modules()
-        if module.__class__.__name__ == "QuantizedExpertWeight"
+        if isinstance(module, QuantizedLinear)
     }
     if quantized_modules:
         runtime_metadata["quantization"] = {
             "weight_quantized": True,
             "modules": quantized_modules,
         }
-    if quantized_experts:
-        runtime_metadata.setdefault("quantization", {"weight_quantized": True})
-        runtime_metadata["quantization"]["experts"] = quantized_experts
     if extra_metadata:
         runtime_metadata["extra"] = dict(extra_metadata)
 
@@ -228,14 +195,10 @@ def load_lpt_v2_checkpoint(
 
 def _restore_quantized_modules(model, state_dict, runtime_metadata):
     """严格加载前只重建文件中实际保存为 FP8 的线性层，支持逐层不同的 scale 形状。"""
-    from .quantized_linear import QuantizedExpertWeight, QuantizedLinear
-
     for key in state_dict:
         if not key.endswith(".weight_fp8"):
             continue
         name = key.removesuffix(".weight_fp8")
-        if name.endswith((".expert_w1", ".expert_w2", ".expert_w3")):
-            continue
         linear = model.get_submodule(name)
         if isinstance(linear, QuantizedLinear):
             # 同一个子模块可由多个 state_dict 路径引用。
@@ -248,23 +211,3 @@ def _restore_quantized_modules(model, state_dict, runtime_metadata):
             device=linear.weight.device, dtype=linear.weight.dtype,
         )
         model.set_submodule(name, restored)
-
-    # MoE 专家权重以独立三维参数保存，量化后对应一个带 buffer 的模块。
-    # 先根据 state_dict 的实际布局重建，随后由严格加载恢复 FP8 和 scale。
-    for key in state_dict:
-        if not key.endswith(".weight_fp8"):
-            continue
-        name = key.removesuffix(".weight_fp8")
-        if not name.endswith((".expert_w1", ".expert_w2", ".expert_w3")):
-            continue
-        parent_name, attribute_name = name.rsplit(".", 1)
-        current = model.get_submodule(parent_name)
-        if isinstance(getattr(current, attribute_name), QuantizedExpertWeight):
-            continue
-        scale = state_dict[f"{name}.weight_scale"]
-        restored = QuantizedExpertWeight(
-            state_dict[key], scale, per_channel=scale.ndim > 0,
-        )
-        # 原始模型字段仍登记在 _parameters 中，先解除登记才能挂载模块。
-        current._parameters.pop(attribute_name, None)
-        setattr(current, attribute_name, restored)

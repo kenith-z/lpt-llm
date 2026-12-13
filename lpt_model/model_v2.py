@@ -1,15 +1,15 @@
 """LPT v2 主干模型。
 
 本文件实现 v2 P1 的最小可运行主干：
-- Local SDPA Attention 主干，FA3/FA2 只作为后续评估后端保留在选择器中。
+- MLA 使用单头共享 KV，局部滑窗和压缩检索统一通过稀疏注意力计算。
 - Shared RetNetAssist 生成低维摘要，默认通过 Q-only adapter 调制 query。
 - Paged KV cache 以页池保存局部窗口 K/V，Assist 状态与 KV 生命周期隔离。
-- 同质 SwiGLU-MoE FFN，router 使用 FP32，experts 无状态。
+- 各层使用独立的稠密 SwiGLU FFN，层内所有 token 共享三组投影。
 
 代码注释重点对齐 `help/LPTv2模型定型方案.md`：
 - 训练 forward 默认关闭 KV cache，避免把训练 K/V 写入运行态页池。
 - RetNetAssist 只通过低秩 adapter 影响当前 Q/K 或上下文残差，不写入 Paged KV。
-- xLSTMMemory 只作为 FFN 输入 adapter，不作为 expert、router target 或 Attention 状态。
+- xLSTMMemory 只增强 FFN 的归一化输入，不参与 Attention 状态更新。
 - Paged KV、RetNetAssistState、xLSTMMemoryState 三类状态由 request_id 隔离。
 """
 
@@ -21,7 +21,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .sparse_attention import sparse_attn
+from .sparse_attention import build_window_indices, sparse_attn
 from .mhc import HyperConnectionsMixin
 
 from lpt_config import (
@@ -33,15 +33,12 @@ from lpt_config import (
     is_xlstm_memory_enabled_for_layer,
     ModelConfig,
 )
-from lpt_runtime import grouped_swiglu_cpu, grouped_swiglu_cuda, resolve_attention_backend
-from lpt_runtime.optimized_kernels import optimized_scaled_dot_product_attention
 
 from .common import RMSNorm, build_position_ids
 from .position_encoding import build_rotary_position_encoding
 from .state_v2 import (
     AttentionLayerState,
     LayerStateV2,
-    MoELayerState,
     PagedKVReference,
     RetNetAssistState,
     xLSTMMemoryState,
@@ -121,57 +118,6 @@ def _retnet_state_slot_count(config):
         if is_retnet_assist_enabled_for_layer(config, layer_index)
     }
     return max(slots) + 1 if slots else int(config.num_layers)
-
-
-def _build_local_attention_mask(
-    attention_mask,
-    query_length,
-    key_length,
-    device,
-    *,
-    window_size,
-    segment_ids=None,
-    allow_mask_elision=True,
-):
-    """构造 sliding-window causal mask，兼容 prefill、decode 与 sequence packing。"""
-    key_positions = torch.arange(key_length, device=device)
-    query_positions = torch.arange(
-        key_length - query_length,
-        key_length,
-        device=device,
-    )
-    causal_mask = key_positions.unsqueeze(0) <= query_positions.unsqueeze(1)
-    window_mask = key_positions.unsqueeze(0) >= (
-        query_positions.unsqueeze(1) - int(window_size) + 1
-    )
-    mask = (causal_mask & window_mask).unsqueeze(0).unsqueeze(0)
-
-    tail_attention_mask = _slice_tail_mask(attention_mask, key_length)
-    if tail_attention_mask is not None:
-        # 只屏蔽当前 K/V 可见范围内的 padding；prefill/decode 拼接历史 K/V 后，
-        # 前缀 token 已通过 key_length 对齐，因此这里不能直接使用完整 attention_mask。
-        # 未显式提供历史 mask 时，模型为新增输入生成全 1 mask。
-        if tail_attention_mask.size(-1) < key_length:
-            tail_attention_mask = F.pad(tail_attention_mask, (key_length - tail_attention_mask.size(-1), 0), value=1)
-        key_padding_mask = tail_attention_mask[:, None, None, :].to(device=device, dtype=torch.bool)
-        mask = mask & key_padding_mask
-
-    if segment_ids is not None:
-        key_ids = segment_ids[:, -key_length:]
-        if key_ids.size(-1) < key_length:
-            # 对齐只覆盖最近窗口的 packing 元数据，缺失段号的旧键不可见。
-            key_ids = F.pad(key_ids, (key_length - key_ids.size(-1), 0))
-        key_segment_ids = key_ids[:, None, None, :].to(device=device, dtype=torch.long)
-        query_segment_ids = segment_ids[:, -query_length:][:, None, :, None].to(device=device, dtype=torch.long)
-        # sequence packing 通过 segment_id 阻断同一 packed row 内不同样本之间的监督泄漏。
-        segment_mask = (query_segment_ids == key_segment_ids) & query_segment_ids.ne(0)
-        mask = mask & segment_mask
-
-    # 推理阶段保留全可见 mask 折叠语义；训练快路径直接交给 SDPA，避免
-    # ``bool(mask.all())`` 为一个仅用于算子选择的判断同步整条 CUDA stream。
-    if allow_mask_elision and bool(mask.all()):
-        return None
-    return mask
 
 
 class PagedKVCache:
@@ -337,14 +283,14 @@ class PagedKVCache:
         return self._store_window(request_id, layer_index, full_key, full_value, token_count)
 
     def attention_window_state(self, request_id, layer_index, keys, values, past_state,
-                               query_length, defer_page_write):
-        """同一逻辑块的中间分段保留原精度窗口，只在块末写入正式页。"""
+                               query_length, *, store_dense):
+        """稠密缓存与分段中间状态保留同样的局部窗口，逻辑位置始终按完整历史累加。"""
         history = 0
         if past_state is not None:
             ref = past_state.paged_kv_ref
             history = ref.token_count if ref is not None else past_state.dense_token_count
         token_count = history + query_length
-        if defer_page_write:
+        if store_dense:
             return AttentionLayerState(
                 request_id, layer_index,
                 dense_kv_state=(keys[:, :, -self.attention_window_size:].detach(),
@@ -586,10 +532,7 @@ class QOnlyRetNetAdapter(nn.Module):
     def __init__(self, config):
         super().__init__()
         self.num_heads = int(config.num_heads)
-        self.num_kv_heads = int(config.num_kv_heads)
-        self.head_dim = int(config.head_dim)
-        # MLA 只投影旋转子空间，GQA 的整个头宽参与旋转。
-        self.qk_rope_head_dim = config.rotary_head_dim
+        self.qk_rope_head_dim = config.qk_rope_head_dim
         self.down_projection = nn.Linear(config.retnet_state_dim, config.retnet_adapter_rank, bias=False)
         self.up_projection = nn.Linear(
             config.retnet_adapter_rank,
@@ -693,19 +636,10 @@ class RetNetContextAdapter(nn.Module):
         return output, metrics
 
 
-        return summary_sequence, new_state
-
-
 class MLALocalAttentionMixer(nn.Module):
-    """MLA (Multi-head Latent Attention) 局部注意力混合器。
+    """局部 MLA 使用低秩 Q、单头共享 KV 和分组输出投影。
 
-    使用低秩 Q/KV 投影实现 KV cache 压缩 3-5×：
-    - Q 路径：H → q_lora_rank → num_heads × head_dim
-    - KV 路径：H → (kv_lora_rank + qk_rope_head_dim) → num_heads × (qk_nope_head_dim + v_head_dim)
-    - RoPE 分离：qk_nope_head_dim 不应用 RoPE，qk_rope_head_dim 应用 RoPE
-    - Paged KV 存储低秩表示，实际 cache 大小由 kv_lora_rank 决定
-
-    基于 DeepSeek R1 (modeling_deepseek_R1.py line 656-805)
+    Q 和共享 K 仅在旋转子空间应用 RoPE。滑窗和可选的压缩检索共用稀疏注意力。
     """
 
     def __init__(
@@ -727,15 +661,12 @@ class MLALocalAttentionMixer(nn.Module):
         # 基础维度
         self.hidden_size = int(config.hidden_size)
         self.num_heads = int(config.num_heads)
-        self.num_kv_heads = int(config.num_kv_heads)
         self.head_dim = int(config.head_dim)
-        self.dropout_rate = float(config.dropout_rate)
 
         # MLA 维度
         self.q_lora_rank = int(config.q_lora_rank)
         self.qk_nope_head_dim = int(config.qk_nope_head_dim)
         self.qk_rope_head_dim = int(config.qk_rope_head_dim)
-        self.v_head_dim = self.head_dim  # V 使用完整 head_dim
         self.o_lora_rank = int(config.o_lora_rank)
         self.o_groups = int(config.o_groups)
 
@@ -755,7 +686,6 @@ class MLALocalAttentionMixer(nn.Module):
         self.wkv = nn.Linear(self.hidden_size, self.head_dim, bias=False)
         self.kv_norm = nn.LayerNorm(self.head_dim, eps=config.layer_norm_eps)
 
-        # O 投影：分组低秩（V4.1 标准）
         # O 投影：分组低秩（V4.1: block-diagonal over groups，使用 einsum）
         # wo_a: [o_groups, o_lora_rank, head_dim_per_group] - block-diagonal weight
         # wo_b: [o_groups * o_lora_rank] → [hidden_size]
@@ -767,12 +697,6 @@ class MLALocalAttentionMixer(nn.Module):
             ) * 0.02
         )
         self.wo_b = nn.Linear(self.o_groups * self.o_lora_rank, self.hidden_size, bias=False)
-
-        # Attention 后端决策
-        self.backend_decision = resolve_attention_backend(
-            config.attention_backend_policy,
-            priority=config.attention_backend_priority,
-        )
 
         # Softmax scale
         self.softmax_scale = self.head_dim ** (-0.5)
@@ -804,7 +728,6 @@ class MLALocalAttentionMixer(nn.Module):
                 self.indexer = None
 
             self.compress_ratio = config.sparse_compress_ratio
-            self.index_topk = config.sparse_index_topk
         else:
             self.compressor = None
             self.indexer = None
@@ -816,7 +739,7 @@ class MLALocalAttentionMixer(nn.Module):
         return is_retnet_assist_enabled_for_layer(self.config, self.layer_index)
 
     def _read_past_kv(self, attention_state):
-        """读取上一轮 decode/prefill 保存的 K/V，兼容 paged 与 dense fallback。"""
+        """从页表或稠密窗口读取上一轮保存的 MLA 键值。"""
         if attention_state is None:
             return None, None
         if attention_state.paged_kv_ref is not None:
@@ -928,7 +851,7 @@ class MLALocalAttentionMixer(nn.Module):
         query_states = torch.cat([q_nope, q_pe], dim=-1)
         # K: [batch, 1, seq, head_dim] = [nope | rope] (MQA 单头)
         key_states = torch.cat([k_nope, k_pe], dim=-1)
-        # V: [batch, 1, seq, v_head_dim] (MQA 单头)
+        # V: [batch, 1, seq, head_dim] (MQA 单头)
         value_states = v
 
         # ========== Paged KV Cache 管理 ==========
@@ -1024,9 +947,11 @@ class MLALocalAttentionMixer(nn.Module):
                 compress_idxs = selected
 
         # ========== 拼接历史 KV ==========
-        if use_kv_cache and past_k is not None:
-            key_states = torch.cat([past_k.to(device=key_states.device, dtype=key_states.dtype), key_states], dim=2)
-            value_states = torch.cat([past_v.to(device=value_states.device, dtype=value_states.dtype), value_states], dim=2)
+        if past_k is not None:
+            # 块首查询占用一个窗口位置。只拼接可见历史，使最短合法掩码也与 KV 对齐。
+            start = max(0, past_k.size(2) + 1 - self.config.attention_window_size)
+            key_states = torch.cat([past_k[:, :, start:].to(key_states), key_states], dim=2)
+            value_states = torch.cat([past_v[:, :, start:].to(value_states), value_states], dim=2)
 
         # 修复问题4：在拼接历史KV后，计算正确的窗口offset并加到压缩索引上
         window_kv_length = key_states.size(2)
@@ -1040,17 +965,11 @@ class MLALocalAttentionMixer(nn.Module):
 
         attention_state = None
         if use_kv_cache:
-            if self.config.cache_backend == PAGED_KV_CACHE_BACKEND:
-                attention_state = self.paged_kv_cache.attention_window_state(
-                    request_id, self.layer_index, key_states, value_states,
-                    layer_state.attention, query_length, defer_page_write,
-                )
-            else:
-                attention_state = AttentionLayerState(
-                    request_id=request_id,
-                    layer_index=self.layer_index,
-                    dense_kv_state=(key_states.detach(), value_states.detach()),
-                )
+            attention_state = self.paged_kv_cache.attention_window_state(
+                request_id, self.layer_index, key_states, value_states,
+                layer_state.attention, query_length,
+                store_dense=defer_page_write or self.config.cache_backend != PAGED_KV_CACHE_BACKEND,
+            )
 
         # ========== V4.1 Sparse Attention ==========
         # V4.1: K 和 V 共享同一个向量，移除单头维度
@@ -1076,8 +995,7 @@ class MLALocalAttentionMixer(nn.Module):
 
             # 应用 RoPE（只到 k_pe）
             compress_k_pe = compress_k_pe.unsqueeze(1)  # [batch, 1, n_groups, rope_dim]
-            _, compress_k_pe = rope_cache(
-                compress_k_pe,  # dummy q
+            compress_k_pe = rope_cache.apply_to_query(
                 compress_k_pe,
                 compress_positions,
                 sequence_length=rope_sequence_length,
@@ -1091,57 +1009,10 @@ class MLALocalAttentionMixer(nn.Module):
             kv_shared = torch.cat([kv_shared, compress_kv_with_rope], dim=1)
             # kv_shared: [batch, seq + n_groups, head_dim]
 
-        # 生成 topk_idxs（窗口 + 压缩）
-        window_size = self.config.attention_window_size
-        seq_len = key_states.size(2)
-
-        # 修复问题2：逐样本生成窗口索引，不使用第0行扩展到整个batch
-        # 修复问题3：压缩区也需要应用padding/packing隔离
-        # 1. 窗口索引（滑窗模式 + padding/packing 隔离）
-        topk_idxs_list = []
-        for batch_idx in range(batch_size):
-            batch_topk_idxs = []
-            for query_idx in range(query_length):
-                start = max(0, query_idx + seq_len - query_length - window_size + 1)
-                end = query_idx + seq_len - query_length + 1
-                indices = torch.arange(start, end, device=x_norm.device, dtype=torch.int32)
-
-                # 修复问题2：逐样本应用 attention_mask 和 segment_ids 隔离
-                valid_mask = torch.ones(len(indices), dtype=torch.bool, device=x_norm.device)
-
-                # Padding 隔离：屏蔽被 mask 掉的位置
-                if attention_mask is not None and len(indices) > 0:
-                    mask_len = attention_mask.size(1)
-                    if mask_len >= seq_len:
-                        # 使用当前样本的 mask，而非第0行
-                        key_attention_mask = attention_mask[batch_idx, -seq_len:]
-                        if end <= seq_len:
-                            key_mask_slice = key_attention_mask[start:end]
-                            valid_mask = valid_mask & key_mask_slice.bool()
-
-                # Segment 隔离：sequence packing 时只看相同 segment 的 token
-                if segment_ids is not None and len(indices) > 0:
-                    seg_len = segment_ids.size(1)
-                    if seg_len >= seq_len:
-                        # 使用当前样本的 segment_ids，而非第0行
-                        key_segment_ids = segment_ids[batch_idx, -seq_len:]
-                        query_segment_id = segment_ids[batch_idx, -query_length + query_idx]
-                        if end <= seq_len:
-                            key_segment_slice = key_segment_ids[start:end]
-                            # 只保留相同 segment 的位置（segment_id=0 表示 padding，也要屏蔽）
-                            valid_mask = valid_mask & (key_segment_slice == query_segment_id) & (query_segment_id != 0)
-
-                # 将无效位置标记为 -1
-                indices = torch.where(valid_mask, indices, torch.tensor(-1, dtype=torch.int32, device=x_norm.device))
-
-                # Pad 到 window_size（用 -1 表示无效）
-                if len(indices) < window_size:
-                    pad_len = window_size - len(indices)
-                    pad = torch.full((pad_len,), -1, device=x_norm.device, dtype=torch.int32)
-                    indices = torch.cat([indices, pad])
-                batch_topk_idxs.append(indices)
-            topk_idxs_list.append(torch.stack(batch_topk_idxs))  # [query_length, window_size]
-        topk_idxs = torch.stack(topk_idxs_list)  # [batch, query_length, window_size]
+        topk_idxs = build_window_indices(
+            batch_size, query_length, window_kv_length, self.config.attention_window_size,
+            device=x_norm.device, attention_mask=attention_mask, segment_ids=segment_ids,
+        )
 
         if compress_idxs is not None:
             # Indexer 已在候选选择之前应用因果、padding 和 packing 约束。
@@ -1158,17 +1029,11 @@ class MLALocalAttentionMixer(nn.Module):
             softmax_scale=self.softmax_scale,
         )  # [batch, query_length, num_heads, head_dim]
 
-        # 转回 [batch, num_heads, query_length, head_dim]
-        out = out.transpose(1, 2)
-
         # ========== O 投影（分组低秩，V4.1 标准）==========
-        # out: [batch, num_heads, query_length, head_dim] → [batch, query_length, num_heads * head_dim]
-        out = out.transpose(1, 2).contiguous().view(batch_size, query_length, self.num_heads * self.head_dim)
-
         # 分组低秩投影（V4.1: block-diagonal，使用 einsum）
-        # 1. 将输出按 o_groups 分组：[batch, seq, num_heads * head_dim] → [batch, seq, o_groups, head_dim_per_group]
+        # 1. 稀疏注意力已经返回 [batch, seq, num_heads, head_dim]。
         head_dim_per_group = self.num_heads * self.head_dim // self.o_groups
-        out_grouped = out.view(batch_size, query_length, self.o_groups, head_dim_per_group)
+        out_grouped = out.reshape(batch_size, query_length, self.o_groups, head_dim_per_group)
 
         # 2. wo_a 对每组独立投影（block-diagonal）：
         #    out_grouped: [batch, seq, o_groups, head_dim_per_group]
@@ -1215,359 +1080,17 @@ class MLALocalAttentionMixer(nn.Module):
         return attention_output, new_state
 
 
-class LocalAttentionMixerV2(nn.Module):
-    """Local Attention + RetNetAssist Q/QK adapter。"""
+class DenseSwiGLU(nn.Module):
+    """所有 token 共用门控、升维和降维投影的稠密前馈层。"""
 
-    def __init__(
-        self,
-        config,
-        layer_index,
-        retnet_assist,
-        q_adapter,
-        context_adapter,
-        paged_kv_cache,
-        *,
-        retnet_state_slot=None,
-    ):
+    def __init__(self, config):
         super().__init__()
-        self.config = config
-        self.layer_index = int(layer_index)
-        self.retnet_state_slot = self.layer_index if retnet_state_slot is None else int(retnet_state_slot)
-        self.hidden_size = int(config.hidden_size)
-        self.num_heads = int(config.num_heads)
-        self.num_kv_heads = int(config.num_kv_heads)
-        self.head_dim = int(config.head_dim)
-        self.dropout_rate = float(config.dropout_rate)
-        self.retnet_assist = retnet_assist
-        self.paged_kv_cache = paged_kv_cache
-        self.q_adapter = q_adapter
-        self.context_adapter = context_adapter
-        self.q_proj = nn.Linear(self.hidden_size, self.num_heads * self.head_dim, bias=False)
-        self.k_proj = nn.Linear(self.hidden_size, self.num_kv_heads * self.head_dim, bias=False)
-        self.v_proj = nn.Linear(self.hidden_size, self.num_kv_heads * self.head_dim, bias=False)
-        self.o_proj = nn.Linear(self.hidden_size, self.hidden_size, bias=False)
-        self.backend_decision = resolve_attention_backend(
-            config.attention_backend_policy,
-            priority=config.attention_backend_priority,
-            required_capabilities=("training", "prefill", "sliding_window", "longrope2"),
-            dtype=torch.get_default_dtype(),
-        )
+        self.gate_proj = nn.Linear(config.hidden_size, config.intermediate_size, bias=False)
+        self.up_proj = nn.Linear(config.hidden_size, config.intermediate_size, bias=False)
+        self.down_proj = nn.Linear(config.intermediate_size, config.hidden_size, bias=False)
 
-    def _retnet_enabled_for_layer(self):
-        """本层是否参与 RetNetAssist 参数和状态更新。"""
-        return is_retnet_assist_enabled_for_layer(self.config, self.layer_index)
-
-    def _read_past_kv(self, attention_state):
-        """读取上一轮 decode/prefill 保存的 K/V，兼容 paged 与 dense fallback。"""
-        if attention_state is None:
-            return None, None
-        if attention_state.paged_kv_ref is not None:
-            return self.paged_kv_cache.read(attention_state.paged_kv_ref)
-        if attention_state.dense_kv_state:
-            return attention_state.dense_kv_state
-        return None, None
-
-    def forward(
-        self,
-        x_norm,
-        position_ids,
-        rope_cache,
-        rope_sequence_length=None,
-        attention_mask=None,
-        segment_ids=None,
-        layer_state=None,
-        request_id=DEFAULT_REQUEST_ID,
-        use_kv_cache=True,
-        collect_runtime_state=True,
-        shared_sparse_state=None,
-        defer_page_write=False,
-    ):
-        """执行单层局部注意力，并返回新的 Attention/RetNet 状态。"""
-        layer_state = layer_state or LayerStateV2()
-        batch_size, query_length, _ = x_norm.shape
-
-        # Q/K/V 先由当前 token 的归一化特征生成，RetNetAssist 只在后续调制 Q/K；
-        # 这样已写入 cache 的历史 K/V 不会被后验修改。
-        q = self.q_proj(x_norm).view(batch_size, query_length, self.num_heads, self.head_dim).transpose(1, 2)
-        k = self.k_proj(x_norm).view(batch_size, query_length, self.num_kv_heads, self.head_dim).transpose(1, 2)
-        v = self.v_proj(x_norm).view(batch_size, query_length, self.num_kv_heads, self.head_dim).transpose(1, 2)
-
-        summary_sequence = None
-        if self._retnet_enabled_for_layer():
-            summary_sequence, retnet_state = self.retnet_assist(
-                x_norm,
-                attention_mask=attention_mask,
-                segment_ids=segment_ids,
-                previous_state=layer_state.retnet_assist,
-                request_id=request_id,
-                layer_index=self.layer_index,
-                state_slot=self.retnet_state_slot,
-                collect_runtime_state=collect_runtime_state,
-            )
-            # adapter metrics 会写入 RetNetAssistState，资源/实验报告可直接观察
-            # delta_norm 与 alpha，便于区分机制是否真正参与前向。
-            q, k, adapter_metrics = self.q_adapter.apply_to_qk(
-                summary_sequence,
-                q,
-                k,
-                collect_runtime_metrics=collect_runtime_state,
-            )
-            retnet_state = replace(retnet_state, **adapter_metrics)
-        else:
-            # 禁用 RetNetAssist 的层必须清空传入状态，避免 state pool 绑定时把共享 slot 的状态串到未启用层。
-            retnet_state = None
-
-        q, k = rope_cache(
-            q,
-            k,
-            position_ids,
-            sequence_length=rope_sequence_length,
-        )
-        use_kv_cache = bool(use_kv_cache)
-        past_k, past_v = self._read_past_kv(layer_state.attention) if use_kv_cache else (None, None)
-
-        if past_k is not None:
-            k = torch.cat((past_k.to(k.device), k), dim=2)
-            v = torch.cat((past_v.to(v.device), v), dim=2)
-        # 块内第一个查询仍需要自己的完整窗口。只裁剪供下次调用的缓存，
-        # 当前块的每个查询由因果滑窗 mask 选择对应的 KV。
-        attention_state = None
-        if use_kv_cache and self.config.cache_backend == PAGED_KV_CACHE_BACKEND:
-            attention_state = self.paged_kv_cache.attention_window_state(
-                request_id, self.layer_index, k, v, layer_state.attention, query_length, defer_page_write,
-            )
-        elif use_kv_cache:
-            window_size = int(self.config.attention_window_size)
-            attention_state = AttentionLayerState(
-                request_id=request_id,
-                layer_index=self.layer_index,
-                dense_kv_state=(k[:, :, -window_size:].detach(), v[:, :, -window_size:].detach()),
-                dense_token_count=(layer_state.attention.dense_token_count if layer_state.attention else 0) + query_length,
-            )
-
-        sdpa_mask = _build_local_attention_mask(
-            attention_mask,
-            query_length,
-            k.size(2),
-            x_norm.device,
-            window_size=self.config.attention_window_size,
-            segment_ids=segment_ids,
-            allow_mask_elision=collect_runtime_state,
-        )
-        # 后端决策进入实际执行路径。当前 sdpa 是 CPU/Windows 可用的统一实现。
-        # FlashAttention 只有在能力探测确认可用时才会被选择，避免记录与实际执行不一致。
-        if self.backend_decision.selected_backend == "sdpa":
-            out = optimized_scaled_dot_product_attention(
-                q,
-                k,
-                v,
-                attn_mask=sdpa_mask,
-                dropout_p=self.dropout_rate if self.training else 0.0,
-                is_causal=False,
-                enable_gqa=self.num_heads != self.num_kv_heads,
-            )
-        else:
-            raise RuntimeError(
-                f"Attention 后端 {self.backend_decision.selected_backend!r} 尚未注册执行实现。"
-            )
-        out = out.transpose(1, 2).contiguous().view(batch_size, query_length, self.hidden_size)
-        attention_output = self.o_proj(out)
-        if self._retnet_enabled_for_layer() and bool(self.config.retnet_context_adapter_enabled):
-            attention_output, context_metrics = self.context_adapter(
-                summary_sequence,
-                attention_output,
-                collect_runtime_metrics=collect_runtime_state,
-            )
-            retnet_state = replace(retnet_state, **context_metrics)
-
-        new_state = replace(
-            layer_state,
-            attention=attention_state,
-            retnet_assist=retnet_state,
-        )
-        return attention_output, new_state
-
-
-class SwiGLUMoE(nn.Module):
-    """使用打包权重和 grouped GEMM 的同质 SwiGLU-MoE FFN。
-
-    专家权重沿用 ``nn.Linear`` 的参数方向，直接注册为三块大张量：
-    ``expert_w1/expert_w3=[E,I,H]``、``expert_w2=[E,H,I]``。这样路由后
-    可以按 expert 连续排列 token，并把同一投影的全部专家交给一次
-    ``F.grouped_mm``；CPU 则使用 ``lpt_runtime.grouped_moe`` 的参考后端。
-    """
-
-    def __init__(self, config, layer_index):
-        super().__init__()
-        self.config = config
-        self.layer_index = int(layer_index)
-        self.hidden_size = int(config.hidden_size)
-        self.num_experts = int(config.moe_num_experts)
-        self.top_k = int(config.moe_top_k)
-        self.router = nn.Linear(self.hidden_size, self.num_experts, bias=False)
-
-        # V4.1 路由配置
-        self.score_func = str(config.moe_score_func)
-        self.gate_temp = float(config.moe_gate_temp)
-        self.route_scale = float(config.moe_route_scale)
-
-        # Per-expert bias（用于负载均衡，不影响最终权重）
-        if config.moe_gate_bias_enabled:
-            self.gate_bias = nn.Parameter(torch.zeros(self.num_experts, dtype=torch.float32))
-        else:
-            self.register_buffer("gate_bias", torch.zeros(self.num_experts, dtype=torch.float32))
-
-        self.intermediate_size = ((int(8 * self.hidden_size / 3) + 255) // 256) * 256
-        self.expert_w1 = nn.Parameter(
-            torch.empty(self.num_experts, self.intermediate_size, self.hidden_size)
-        )
-        self.expert_w2 = nn.Parameter(
-            torch.empty(self.num_experts, self.hidden_size, self.intermediate_size)
-        )
-        self.expert_w3 = nn.Parameter(
-            torch.empty(self.num_experts, self.intermediate_size, self.hidden_size)
-        )
-        self._reset_expert_parameters()
-
-    def _reset_expert_parameters(self):
-        """按对应 ``nn.Linear`` 的 fan-in 界限初始化三块专家权重。"""
-        first_bound = self.hidden_size**-0.5
-        second_bound = self.intermediate_size**-0.5
-        nn.init.uniform_(self.expert_w1, -first_bound, first_bound)
-        nn.init.uniform_(self.expert_w3, -first_bound, first_bound)
-        nn.init.uniform_(self.expert_w2, -second_bound, second_bound)
-
-    def _build_grouped_routes(self, flat_x, flat_indices):
-        """把 ``token×top_k`` 路由整理为按 expert 连续排列的批次。
-
-        返回值中的 ``assignment_order`` 用于同步重排路由权重；输出只要求
-        数学上等价，不再承诺旧实现的浮点累加顺序。``offsets`` 使用每个
-        expert 的累计结束位置，正是 CUDA grouped GEMM 所需的布局；空
-        expert 通过重复 offset 表示，不需要逐 expert 查找 token。
-        """
-        flat_expert_ids = flat_indices.reshape(-1)
-        assignment_order = torch.argsort(flat_expert_ids, stable=True)
-        sorted_expert_ids = flat_expert_ids[assignment_order]
-        token_positions = torch.arange(
-            flat_x.size(0),
-            device=flat_x.device,
-            dtype=torch.long,
-        ).repeat_interleave(self.top_k)
-        sorted_token_positions = token_positions[assignment_order]
-        sorted_x = flat_x[sorted_token_positions]
-        counts = torch.bincount(sorted_expert_ids, minlength=self.num_experts)
-        offsets = counts.cumsum(dim=0, dtype=torch.int32)
-        return (
-            sorted_x,
-            sorted_token_positions,
-            assignment_order,
-            offsets,
-        )
-
-    def forward(
-        self,
-        x_ffn,
-        request_id=DEFAULT_REQUEST_ID,
-        *,
-        collect_runtime_metrics=True,
-    ):
-        """按 router top-k 稀疏执行 SwiGLU experts。
-
-        路由策略基于 DeepSeek V4.1：
-        - bias-shifted TopK：使用 gate_bias 影响专家选择（不影响权重）
-        - sqrtsoftplus/sigmoid/softmax 评分函数
-        - gate_temp 温度控制
-        - route_scale 最终缩放
-
-        路由 token 先按 expert 分组，再通过 grouped GEMM 一次处理每个
-        expert 的全部 token。CUDA 路径消除了原先按 route×expert 的
-        ``nonzero``/Python 循环；CPU 后端仅作为独立 smoke 参考实现。
-        参数布局固定为 v2 新 schema，
-        旧 checkpoint 需要通过离线转换器迁移后再加载。
-        """
-        # Router 计算（FP32 保证稳定性）
-        router_logits = self.router(x_ffn).float() / self.gate_temp
-
-        # 应用评分函数
-        if self.score_func == "softmax":
-            scores = F.softmax(router_logits, dim=-1)
-        elif self.score_func == "sigmoid":
-            scores = torch.sigmoid(router_logits)
-        else:  # sqrtsoftplus (V4.1 默认)
-            scores = F.softplus(router_logits).sqrt()
-
-        # Bias-shifted TopK：bias 影响选择，但不影响权重
-        scores_for_selection = scores + self.gate_bias.unsqueeze(0)
-        _, topk_indices = torch.topk(scores_for_selection, k=self.top_k, dim=-1, sorted=False)
-
-        # 权重来自原始 scores（不含 bias）
-        topk_weights = scores.gather(-1, topk_indices)
-
-        # 应用路由缩放
-        topk_weights = topk_weights * self.route_scale
-        topk_weights = topk_weights.to(dtype=x_ffn.dtype)
-
-        flat_x = x_ffn.reshape(-1, self.hidden_size)
-        flat_indices = topk_indices.reshape(-1, self.top_k)
-        flat_weights = topk_weights.reshape(-1, self.top_k)
-        (
-            sorted_x,
-            sorted_token_positions,
-            assignment_order,
-            offsets,
-        ) = self._build_grouped_routes(flat_x, flat_indices)
-
-        if sorted_x.numel() == 0:
-            sorted_output = sorted_x.new_empty((0, self.hidden_size))
-        elif sorted_x.is_cuda:
-            sorted_output = grouped_swiglu_cuda(
-                sorted_x,
-                self.expert_w1,
-                self.expert_w2,
-                self.expert_w3,
-                offsets,
-            )
-        else:
-            sorted_output = grouped_swiglu_cpu(
-                sorted_x,
-                self.expert_w1,
-                self.expert_w2,
-                self.expert_w3,
-                offsets,
-            )
-
-        if sorted_output.dtype != flat_x.dtype:
-            sorted_output = sorted_output.to(dtype=flat_x.dtype)
-        sorted_weights = flat_weights.reshape(-1)[assignment_order]
-        routed_output = sorted_output * sorted_weights.unsqueeze(-1)
-        flat_output = torch.zeros_like(flat_x).scatter_add(
-            0,
-            sorted_token_positions.unsqueeze(-1).expand(-1, self.hidden_size),
-            routed_output,
-        )
-        moe_output = flat_output.view_as(x_ffn)
-
-        moe_state = None
-        if collect_runtime_metrics:
-            expert_counts = torch.bincount(
-                topk_indices.reshape(-1),
-                minlength=self.num_experts,
-            )
-            router_probs = F.softmax(router_logits, dim=-1)
-            # MoE 状态只保存观测指标，不保存专家中间激活，避免 checkpoint 膨胀。
-            router_entropy = -(router_probs * router_probs.clamp_min(1e-12).log()).sum(dim=-1).mean()
-            load_fraction = expert_counts.to(dtype=router_logits.dtype) / max(1, topk_indices.numel())
-            load_balance_loss = (load_fraction * load_fraction).sum() * self.num_experts
-            router_z_loss = torch.logsumexp(router_logits, dim=-1).pow(2).mean()
-            moe_state = MoELayerState(
-                request_id=request_id,
-                layer_index=self.layer_index,
-                expert_token_counts=tuple(int(value) for value in expert_counts.detach().cpu().tolist()),
-                router_entropy=float(router_entropy.detach().cpu()),
-                load_balance_loss=float(load_balance_loss.detach().cpu()),
-                router_z_loss=float(router_z_loss.detach().cpu()),
-            )
-        return moe_output, moe_state
+    def forward(self, x):
+        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
 
 
 class xLSTMMemoryAssist(nn.Module):
@@ -1684,11 +1207,7 @@ class xLSTMMemoryAssist(nn.Module):
         adapter_delta = self.up_projection(self.down_projection(memory_sequence))
         adapter_delta = adapter_delta * valid.unsqueeze(-1).to(adapter_delta.dtype)
         effective_beta = effective_beta_fp32.to(dtype=h_ffn.dtype)
-        if self.config.moe_router_input_mode == "memory_augmented_input":
-            x_ffn = h_ffn + effective_beta * adapter_delta
-        else:
-            # ffn_norm_only_eval 用于消融：状态继续更新，但 Router/experts 不读取 adapter 输出。
-            x_ffn = h_ffn
+        x_ffn = h_ffn + effective_beta * adapter_delta
 
         final_counts = row_counts + valid.sum(dim=1)
         last_reason = getattr(previous_state, "last_reset_reason", None)
@@ -1765,30 +1284,18 @@ class LPTBlockV2(nn.Module, HyperConnectionsMixin):
         self.sequence_norm = RMSNorm(config.hidden_size)
         self.ffn_norm = RMSNorm(config.hidden_size)
 
-        # 根据配置选择 MLA 或标准 Attention
-        if config.use_mla:
-            self.attention_mixer = MLALocalAttentionMixer(
-                config,
-                layer_index,
-                retnet_assist,
-                q_adapter,
-                context_adapter,
-                paged_kv_cache,
-                retnet_state_slot=retnet_state_slot,
-            )
-        else:
-            self.attention_mixer = LocalAttentionMixerV2(
-                config,
-                layer_index,
-                retnet_assist,
-                q_adapter,
-                context_adapter,
-                paged_kv_cache,
-                retnet_state_slot=retnet_state_slot,
-            )
+        self.attention_mixer = MLALocalAttentionMixer(
+            config,
+            layer_index,
+            retnet_assist,
+            q_adapter,
+            context_adapter,
+            paged_kv_cache,
+            retnet_state_slot=retnet_state_slot,
+        )
 
         self.xlstm_memory = xLSTMMemoryAssist(config, layer_index)
-        self.feed_forward = SwiGLUMoE(config, layer_index)
+        self.feed_forward = DenseSwiGLU(config)
 
     def _apply(self, fn):
         """保留 mHC 路由参数为 FP32，主干可按配置转换为 BF16/FP16。"""
@@ -1821,7 +1328,7 @@ class LPTBlockV2(nn.Module, HyperConnectionsMixin):
         collect_runtime_state=True,
         shared_sparse_state=None,
     ):
-        """执行一个 LPT v2 block：Attention-First，再进入记忆增强 MoE FFN。"""
+        """先执行 MLA，再将记忆增强后的特征送入稠密 SwiGLU。"""
         layer_state = layer_state or LayerStateV2()
         if self.mhc_enabled:
             # 首个 block 接收普通单流，后续 block 复用上一层的多副本流。
@@ -1859,26 +1366,6 @@ class LPTBlockV2(nn.Module, HyperConnectionsMixin):
                 self.hc_ffn_base,
             )
             ffn_input = self.hc_pre(attn_stream, ffn_pre)
-            h_ffn = self.ffn_norm(ffn_input)
-            # xLSTMMemory 读取 FFN 前归一化特征，只影响 FFN 输入。
-            x_ffn, xlstm_state = self.xlstm_memory(
-                h_ffn,
-                layer_state=layer_state,
-                attention_mask=attention_mask,
-                input_ids=input_ids,
-                segment_ids=segment_ids,
-                boundary_metadata=memory_boundary_metadata,
-                session_event=session_event,
-                request_id=request_id,
-                collect_runtime_state=collect_runtime_state,
-            )
-            ffn_out, moe_state = self.feed_forward(
-                x_ffn,
-                request_id=request_id,
-                collect_runtime_metrics=collect_runtime_state,
-            )
-            ffn_stream = self.hc_post(ffn_out, attn_stream, ffn_post, ffn_comb)
-            x = ffn_stream
         else:
             attn_out, layer_state = self.attention_mixer(
                 self.sequence_norm(x),
@@ -1894,26 +1381,26 @@ class LPTBlockV2(nn.Module, HyperConnectionsMixin):
                 shared_sparse_state=shared_sparse_state,
             )
             x = x + attn_out
-            h_ffn = self.ffn_norm(x)
-            # xLSTMMemory 读取 FFN 前归一化特征，只影响 FFN 输入。
-            x_ffn, xlstm_state = self.xlstm_memory(
-                h_ffn,
-                layer_state=layer_state,
-                attention_mask=attention_mask,
-                input_ids=input_ids,
-                segment_ids=segment_ids,
-                boundary_metadata=memory_boundary_metadata,
-                session_event=session_event,
-                request_id=request_id,
-                collect_runtime_state=collect_runtime_state,
-            )
-            ffn_out, moe_state = self.feed_forward(
-                x_ffn,
-                request_id=request_id,
-                collect_runtime_metrics=collect_runtime_state,
-            )
+            ffn_input = x
+
+        # mHC 与普通残差共用同一条 FFN 路径，xLSTM 只增强归一化后的输入。
+        x_ffn, xlstm_state = self.xlstm_memory(
+            self.ffn_norm(ffn_input),
+            layer_state=layer_state,
+            attention_mask=attention_mask,
+            input_ids=input_ids,
+            segment_ids=segment_ids,
+            boundary_metadata=memory_boundary_metadata,
+            session_event=session_event,
+            request_id=request_id,
+            collect_runtime_state=collect_runtime_state,
+        )
+        ffn_out = self.feed_forward(x_ffn)
+        if self.mhc_enabled:
+            x = self.hc_post(ffn_out, attn_stream, ffn_post, ffn_comb)
+        else:
             x = x + ffn_out
-        layer_state = replace(layer_state, moe=moe_state, xlstm_memory=xlstm_state)
+        layer_state = replace(layer_state, xlstm_memory=xlstm_state)
         return x, layer_state
 
 
@@ -2089,7 +1576,7 @@ class LPTV2(nn.Module):
 
     def _needs_rowwise_sparse(self, input_ids, attention_mask, segment_ids, position_ids, layer_states):
         """不等长 MLA Sparse 批次逐行执行，避免 padding 进入状态。"""
-        if not (self.config.use_mla and self.config.sparse_attention_enabled and input_ids.size(0) > 1):
+        if not self.config.sparse_attention_enabled or input_ids.size(0) == 1:
             return False
         # MTP 收缩活动行后，历史页表以 row_paged_kv_refs 保存，即使活动行
         # 的长度恰好相同也不能走普通批量前向。普通路径只读取单个
@@ -2185,7 +1672,7 @@ class LPTV2(nn.Module):
                              row_reset_counts=_row_value("row_reset_counts"),
                              last_segment_ids=None if memory.last_segment_ids is None else memory.last_segment_ids[row:row + 1])
         return LayerStateV2(attention=attention, sparse_attention=sparse,
-                            retnet_assist=retnet, xlstm_memory=memory, moe=state.moe)
+                            retnet_assist=retnet, xlstm_memory=memory)
 
     def _merge_row_states(self, states, request_id):
         """合并逐行状态并记录每行有效长度。"""
@@ -2358,15 +1845,8 @@ class LPTV2(nn.Module):
                                  ], dim=0),
                                  last_segment_ids=(None if any(value.last_segment_ids is None for value in mem_values)
                                                    else torch.cat([value.last_segment_ids for value in mem_values], dim=0)))
-            moe_values = [value.moe for value in rows]
-            moe = None
-            if any(value is not None for value in moe_values):
-                first = next(value for value in moe_values if value is not None)
-                moe_values = [value if value is not None else replace(first, expert_token_counts=tuple(0 for _ in first.expert_token_counts)) for value in moe_values]
-                moe = replace(first, request_id=request_id,
-                              expert_token_counts=tuple(sum(value.expert_token_counts[i] for value in moe_values) for i in range(len(first.expert_token_counts))))
             merged.append(LayerStateV2(attention=attention, sparse_attention=sparse,
-                                       retnet_assist=retnet, xlstm_memory=memory, moe=moe))
+                                       retnet_assist=retnet, xlstm_memory=memory))
         return tuple(merged)
 
     def _forward_sparse_rows(self, input_ids, *, layer_states, attention_mask, segment_ids,

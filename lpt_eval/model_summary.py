@@ -5,9 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import torch
-
-from lpt_model import estimate_moe_aware_parameter_counts, load_lpt_v2_checkpoint
+from lpt_model import estimate_parameter_counts, load_lpt_v2_checkpoint
 
 
 def _format_int(value):
@@ -20,8 +18,7 @@ PARAMETER_SUMMARY_LABELS = {
     "total_physical_params": "物理总参数(total_physical_params)",
     "active_params_per_token": "每Token激活参数(active_params_per_token)",
     "shared_params": "共享参数(shared_params)",
-    "expert_params": "专家参数(expert_params)",
-    "router_params": "路由参数(router_params)",
+    "ffn_params": "前馈网络参数(ffn_params)",
     "adapter_params": "适配器参数(adapter_params)",
     "state_runtime_bytes": "运行态状态字节(state_runtime_bytes)",
 }
@@ -34,9 +31,9 @@ def _format_summary_line(key, value, *, integer=False):
 
 
 def display_model_parameter_summary(model, *, vocabulary_size=None):
-    """打印 MoE-aware 参数摘要。"""
+    """打印稠密模型的参数摘要。"""
     vocab_size = model.vocabulary_size if vocabulary_size is None else int(vocabulary_size)
-    report = estimate_moe_aware_parameter_counts(model.config, vocabulary_size=vocab_size)
+    report = estimate_parameter_counts(model.config, vocabulary_size=vocab_size)
     payload = report.to_dict()
     lines = [
         "LPT v2 参数摘要",
@@ -44,8 +41,7 @@ def display_model_parameter_summary(model, *, vocabulary_size=None):
         _format_summary_line("total_physical_params", payload["total_physical_params"], integer=True),
         _format_summary_line("active_params_per_token", payload["active_params_per_token"], integer=True),
         _format_summary_line("shared_params", payload["shared_params"], integer=True),
-        _format_summary_line("expert_params", payload["expert_params"], integer=True),
-        _format_summary_line("router_params", payload["router_params"], integer=True),
+        _format_summary_line("ffn_params", payload["ffn_params"], integer=True),
         _format_summary_line("adapter_params", payload["adapter_params"], integer=True),
         _format_summary_line("state_runtime_bytes", payload["state_runtime_bytes"], integer=True),
     ]

@@ -40,11 +40,9 @@ def validate_inference_inputs(
 
     batch_size, length = input_ids.shape
     previous_length, previous_window = _validate_states(model, layer_states, str(request_id), batch_size)
-    key_length = previous_window + length
-    if not model.config.use_mla:
-        # 块首查询最多访问窗口中 W-1 个历史位置，后续查询再依次看见块内输入。
-        key_length = min(previous_window, model.config.attention_window_size - 1) + length
-    elif model.config.sparse_attention_enabled and model.config.sparse_index_source_layers:
+    # 块首查询只会读取至多 W-1 个历史位置，压缩检索还需要完整前缀。
+    key_length = min(previous_window, model.config.attention_window_size - 1) + length
+    if model.config.sparse_attention_enabled and model.config.sparse_index_source_layers:
         # Indexer 对从位置 0 开始的压缩组做全历史检索，页池的局部窗口
         # 只描述未压缩的 KV。丢失旧组的 padding 或段号会改变 TopK。
         key_length = previous_length + length
@@ -88,7 +86,7 @@ def _validate_states(model, states, request_id, batch_size):
             continue
         if not isinstance(state, LayerStateV2):
             raise TypeError("layer_states 必须包含 LayerStateV2。")
-        for component in (state.attention, state.sparse_attention, state.retnet_assist, state.xlstm_memory, state.moe):
+        for component in (state.attention, state.sparse_attention, state.retnet_assist, state.xlstm_memory):
             if component is not None and (component.request_id != request_id or component.layer_index != index):
                 raise ValueError("layer_states 的 request_id 或 layer_index 与请求不一致。")
         if state.retnet_assist is not None and state.retnet_assist.state_slot != model.retnet_layer_to_state_slot[index]:

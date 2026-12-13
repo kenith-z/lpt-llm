@@ -14,7 +14,6 @@ import torch
 
 ATTENTION_LAYER_STATE_V2_TYPE = "attention_layer_state_v2"
 RETNET_ASSIST_STATE_TYPE = "retnet_assist_state"
-MOE_LAYER_STATE_TYPE = "moe_layer_state"
 XLSTM_MEMORY_STATE_TYPE = "xlstm_memory_state"
 
 
@@ -274,41 +273,6 @@ class RetNetAssistState:
 
 
 @dataclass(frozen=True)
-class MoELayerState:
-    """MoE 路由观测状态；专家本身保持无状态。"""
-
-    request_id: str
-    layer_index: int
-    expert_token_counts: tuple[int, ...] = ()
-    router_entropy: float | None = None
-    load_balance_loss: float | None = None
-    router_z_loss: float | None = None
-    state_type: str = MOE_LAYER_STATE_TYPE
-
-    def __post_init__(self):
-        """规范化字段类型。"""
-        object.__setattr__(self, "request_id", str(self.request_id))
-        object.__setattr__(self, "layer_index", int(self.layer_index))
-        object.__setattr__(
-            self,
-            "expert_token_counts",
-            tuple(int(value) for value in self.expert_token_counts),
-        )
-
-    def to_dict(self):
-        """序列化 MoE 运行指标，供资源和 baseline 报告使用。"""
-        return {
-            "state_type": self.state_type,
-            "request_id": self.request_id,
-            "layer_index": self.layer_index,
-            "expert_token_counts": list(self.expert_token_counts),
-            "router_entropy": self.router_entropy,
-            "load_balance_loss": self.load_balance_loss,
-            "router_z_loss": self.router_z_loss,
-        }
-
-
-@dataclass(frozen=True)
 class xLSTMMemoryState:
     """xLSTMAssist FFN 侧记忆状态，独立于 Attention 与 RetNetAssist。"""
 
@@ -374,18 +338,17 @@ class xLSTMMemoryState:
 
 @dataclass(frozen=True)
 class LayerStateV2:
-    """单层 v2 状态组合，五类状态互相隔离。"""
+    """单层的注意力、摘要、记忆和稀疏检索状态彼此隔离。"""
 
     attention: AttentionLayerState | None = None
     retnet_assist: RetNetAssistState | None = None
-    moe: MoELayerState | None = None
     xlstm_memory: xLSTMMemoryState | None = None
     sparse_attention: SparseAttentionState | None = None  # 修复 A/C：跨层共享压缩状态
 
     @property
     def request_id(self):
         """返回本层状态绑定的 request_id；空状态返回 None。"""
-        for state in (self.attention, self.retnet_assist, self.moe, self.xlstm_memory, self.sparse_attention):
+        for state in (self.attention, self.retnet_assist, self.xlstm_memory, self.sparse_attention):
             if state is not None:
                 return state.request_id
         return None
@@ -393,7 +356,7 @@ class LayerStateV2:
     @property
     def layer_index(self):
         """返回本层状态绑定的 layer_index；空状态返回 None。"""
-        for state in (self.attention, self.retnet_assist, self.moe, self.xlstm_memory, self.sparse_attention):
+        for state in (self.attention, self.retnet_assist, self.xlstm_memory, self.sparse_attention):
             if state is not None:
                 return state.layer_index
         return None
@@ -434,7 +397,6 @@ class LayerStateV2:
             "layer_index": self.layer_index,
             "attention": None if self.attention is None else self.attention.to_dict(),
             "retnet_assist": None if self.retnet_assist is None else self.retnet_assist.to_dict(),
-            "moe": None if self.moe is None else self.moe.to_dict(),
             "xlstm_memory": None if self.xlstm_memory is None else self.xlstm_memory.to_dict(),
             "sparse_attention": None if self.sparse_attention is None else self.sparse_attention.to_dict(),
         }

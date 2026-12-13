@@ -9,12 +9,14 @@ import torch
 import torch.nn as nn
 from typing import Dict, Optional
 
-def dequantize_fp8_weight(weight_fp8, scale, target_dtype, *, device=None):
+
+def dequantize_fp8_weight(weight_fp8, scale, target_dtype):
     """先在 FP32 恢复权重幅度，再转换为矩阵乘法的输入精度。"""
-    weight = weight_fp8.to(device=device, dtype=torch.float32)
+    weight = weight_fp8.float()
     scale = scale.to(device=weight.device, dtype=torch.float32)
-    # 旧专家文件每个专家一个 scale，新文件每个专家的每个输出通道一个。
-    scale = scale.reshape(scale.shape + (1,) * (weight.ndim - scale.ndim))
+    # 逐通道缩放沿输出维广播，逐张量缩放直接使用标量。
+    if scale.ndim:
+        scale = scale.view(-1, *([1] * (weight.ndim - 1)))
     return (weight * scale).to(target_dtype)
 
 
@@ -152,22 +154,9 @@ def quantize_model_weights(
     per_channel: bool = False,
     exclude_modules: Optional[tuple] = None
 ) -> tuple[FP8WeightQuantizer, dict[str, torch.Tensor]]:
-    """量化模型中所有线性层的权重
+    """导出线性层的 FP8 权重和缩放系数，保留原模型参数。
 
-    警告：此函数直接修改 nn.Linear 的权重为 float8，会导致以下问题：
-    1. 类型不匹配：普通前向会报 Float 与 Float8_e4m3fn 类型不匹配
-    2. 无 .weight 兼容性：直接替换后外部代码访问 .weight.device 会失败
-    3. 无法覆盖 MoE 专家：MoE 专家权重是独立 Parameter，遍历 Linear 无法覆盖
-
-    推荐使用：
-    - 对于完整模型替换：使用 lpt_model.quantized_linear.replace_linear_with_quantized
-    - 对于 QAT 训练：使用 lpt_training.quantization.qat.replace_linear_with_qat
-
-    此函数保留用于：
-    - 单独量化权重张量（不替换模块）
-    - 研究和调试用途
-
-    修复问题13：返回量化后的权重字典，供调用者使用
+    需要原地替换推理模块时使用 lpt_model.quantized_linear.replace_linear_with_quantized。
 
     Args:
         model: 要量化的模型
@@ -184,23 +173,11 @@ def quantize_model_weights(
         exclude_modules = ()
 
     quantizer = FP8WeightQuantizer(mode=mode, per_channel=per_channel)
-    quantized_weights = {}  # 修复问题13：存储量化后的权重
+    quantized_weights = {}
 
-    # 遍历所有线性层
     for name, module in model.named_modules():
         if isinstance(module, nn.Linear) and not isinstance(module, exclude_modules):
-            # 量化权重
             weight_name = f"{name}.weight"
-            weight_fp8 = quantizer.quantize_weight(module.weight.data, weight_name)
-
-            # 修复问题13：将量化后的权重存储到返回字典中
-            quantized_weights[weight_name] = weight_fp8
-
-            # 警告：直接替换权重会导致类型不匹配！
-            # 这里保留此行为用于特定用途，但生产代码应使用 QuantizedLinear
-            # module.weight.data = weight_fp8  # 不再直接替换！
-
-            # 将量化后的权重和 scale 存储在量化器中，由调用者决定如何使用
-            # 如果需要真正替换模块，请使用 replace_linear_with_quantized
+            quantized_weights[weight_name] = quantizer.quantize_weight(module.weight.detach(), weight_name)
 
     return quantizer, quantized_weights

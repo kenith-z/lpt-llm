@@ -67,6 +67,8 @@ class LongRoPEScaledRotaryEmbedding(torch.nn.Module):
             self.mscale = torch.tensor([*mscale_factors, *mscale_factors], dtype=torch.float32, device=device)
 
         self.rescale_factors = torch.tensor(rescale_factors, dtype=torch.float32, device=device)
+        # 静态反频率按计算设备生成，独立于模型精度，避免随模型转成半精度。
+        self._fixed_inv_freq = None
 
         self.forward = {"LPT": self._forward_LPT, "mistral": self._forward_mistral}[model_type]
         if model_type == "mistral":
@@ -102,6 +104,8 @@ class LongRoPEScaledRotaryEmbedding(torch.nn.Module):
         - dim < 4 时不使用 NTK 缩放（避免除零和数值不稳定）
         - beta_fast == beta_slow 时直接使用 rescale_factors
         """
+        if self._fixed_inv_freq is not None and self._fixed_inv_freq.device == device:
+            return self._fixed_inv_freq
         rescale_factors = self.rescale_factors.to(device)
         exponent = torch.arange(0, self.dim, 2, dtype=torch.float32, device=device) / self.dim
 
@@ -142,6 +146,7 @@ class LongRoPEScaledRotaryEmbedding(torch.nn.Module):
             # dim < 4 或 beta_fast == beta_slow 时走此分支
             inv_freq = 1.0 / (rescale_factors * (self.base ** exponent))
 
+        self._fixed_inv_freq = inv_freq
         return inv_freq
 
     @torch.no_grad()
@@ -155,23 +160,23 @@ class LongRoPEScaledRotaryEmbedding(torch.nn.Module):
         return (emb.cos() * self.mscale).to(x.dtype), (emb.sin() * self.mscale).to(x.dtype)
 
     @torch.no_grad()
-    def _forward_LPT(self, x, position_ids, seq_len=None):
-        """LPT 路径：使用显式 position_ids 生成 cos/sin。"""
+    def rotary_pairs(self, x, position_ids, seq_len=None):
+        """每个旋转对只生成一组系数，供两半通道及所有注意力头共享。"""
         seq_len = x.shape[-2] if seq_len is None else seq_len
         inv_freq = self._calc_inv_freq(seq_len, x.device)
-        inv_freq_expanded = inv_freq[None, :, None].float().expand(position_ids.shape[0], -1, 1)
-        position_ids_expanded = position_ids[:, None, :].float()
-
-        # Force float32 since bfloat16 loses precision on long contexts
-        # See https://github.com/huggingface/transformers/pull/29285
-        device_type = x.device.type
-        device_type = device_type if isinstance(device_type, str) and device_type != "mps" else "cpu"
+        # 长窗位置在 BF16 中会丢失低位，先用 FP32 做外积和三角函数。
+        device_type = "cpu" if x.device.type == "mps" else x.device.type
         with torch.autocast(device_type=device_type, enabled=False):
-            freqs = (inv_freq_expanded.float() @ position_ids_expanded.float()).transpose(1, 2)
-            emb = torch.cat((freqs, freqs), dim=-1)
-            cos = emb.cos() * self.mscale
-            sin = emb.sin() * self.mscale
-        return cos.to(dtype=x.dtype), sin.to(dtype=x.dtype)
+            freqs = position_ids.float().unsqueeze(-1) * inv_freq
+            scale = self.mscale
+            if isinstance(scale, torch.Tensor):
+                scale = scale[:self.dim // 2].to(x.device)
+            return (freqs.cos() * scale).to(x.dtype), (freqs.sin() * scale).to(x.dtype)
+
+    def _forward_LPT(self, x, position_ids, seq_len=None):
+        """直接调用底层 embedding 时返回完整旋转维度。"""
+        cos, sin = self.rotary_pairs(x, position_ids, seq_len)
+        return torch.cat((cos, cos), dim=-1), torch.cat((sin, sin), dim=-1)
 
 
 class DynamicLongRoPEScaledRotaryEmbedding(LongRoPEScaledRotaryEmbedding):
@@ -188,7 +193,7 @@ class DynamicLongRoPEScaledRotaryEmbedding(LongRoPEScaledRotaryEmbedding):
         current_scale = seq_len / self.original_max_position_embeddings
         original_scale = self.max_position_embeddings / self.original_max_position_embeddings
         dynamic_scale = (current_scale - 1.0) / (original_scale - 1.0)
-        rescale_factors = 1.0 + (self.rescale_factors - 1.0) * dynamic_scale
+        rescale_factors = 1.0 + (rescale_factors - 1.0) * dynamic_scale
         exponent = torch.arange(0, self.dim, 2, dtype=torch.float32, device=device) / self.dim
 
         # YaRN NTK-aware 插值（与基类相同逻辑）

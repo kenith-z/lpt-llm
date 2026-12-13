@@ -1,14 +1,33 @@
-"""V4.1 Sparse Attention 实现（参考 deepseekv41/kernel.py line 310-403）
-
-实现 V4.1 的 sparse attention，支持：
-1. K/V 共享：单个 head_dim 向量同时作为 K 和 V
-2. 稀疏索引：通过 topk_idxs 指定每个 query 关注的位置
-3. Attention Sink：首个 token 的 learnable bias
-4. 数值稳定的 softmax
-"""
+"""MLA 滑窗索引、共享 KV 稀疏注意力及其 PyTorch 对照实现。"""
 
 import torch
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
+
+
+# 仅限制每块展开的 KV。头维 192、窗口 512 时，4096 个 BF16 查询整段展开需 768 MiB。
+_KV_BLOCK_BYTES = 64 * 1024 * 1024
+
+
+def build_window_indices(
+    batch_size, query_length, key_length, window_size, *, device, attention_mask=None, segment_ids=None,
+):
+    """批量生成局部 KV 下标。查询对应键序列末尾，短窗口从左排列并在右侧补 -1。"""
+    positions = torch.arange(key_length - query_length, key_length, device=device, dtype=torch.int32)
+    offsets = torch.arange(window_size, device=device, dtype=torch.int32)
+    starts = (positions - window_size + 1).clamp_min_(0)
+    indices = starts[:, None] + offsets
+    visible = indices <= positions[:, None]
+    # 窗口尚未填满时，右端补位不能越界读取元数据。补位最终仍由 visible 屏蔽。
+    indices.clamp_max_(key_length - 1)
+    # 未传掩码时，模型补的全 1 张量只有本次查询的宽度，不含历史键。
+    if attention_mask is not None and attention_mask.size(1) >= key_length:
+        visible = visible & attention_mask[:, -key_length:].bool()[:, indices]
+    if segment_ids is not None and segment_ids.size(1) >= key_length:
+        key_segments = segment_ids[:, -key_length:][:, indices]
+        query_segments = segment_ids[:, -query_length:, None]
+        visible = visible & (key_segments == query_segments) & (query_segments != 0)
+    return indices.expand(batch_size, -1, -1).masked_fill(~visible, -1)
 
 
 def sparse_attn_pytorch(
@@ -18,66 +37,22 @@ def sparse_attn_pytorch(
     topk_idxs: torch.Tensor,
     scale: float,
 ) -> torch.Tensor:
-    """
-    纯 PyTorch 实现 V4.1 sparse attention
-
-    参考：deepseekv41/kernel.py line 310-403
-
-    Args:
-        q: [batch, seq_q, num_heads, head_dim] - Query
-        kv: [batch, seq_kv, head_dim] - 共享的 K/V（V4.1: 单个向量）
-        attn_sink: [num_heads] - Attention sink bias
-        topk_idxs: [batch, seq_q, topk] - 稀疏索引（-1 表示无效）
-        scale: float - Softmax scale (1 / sqrt(head_dim))
-
-    Returns:
-        o: [batch, seq_q, num_heads, head_dim] - Output
-    """
-    batch, seq_q, num_heads, _ = q.shape
-    topk = topk_idxs.size(-1)
-
-    # 1. 处理无效索引（-1）
-    valid_mask = (topk_idxs >= 0)  # [batch, seq_q, topk]
-    indices = topk_idxs.clamp(min=0)  # 将 -1 替换为 0（后续用 mask 过滤）
-
+    """整段 PyTorch 对照。Q 为 [B, Q, H, D]，所有头共享 [B, K, D] 的 KV。"""
     # 直接索引原始 KV，使重复位置的梯度累加到对应样本的 KV 行。
-    # 若先将 KV 扩展到 query 维再 gather，反向会分配 [B, Q, KV长度, D] 的临时梯度。
-    batch_indices = torch.arange(batch, device=kv.device)[:, None, None]
-    kv_gathered = kv[batch_indices, indices]  # [batch, seq_q, topk, head_dim]
+    batch_indices = torch.arange(q.size(0), device=kv.device)[:, None, None]
+    kv_gathered = kv[batch_indices, topk_idxs.clamp_min(0)]
+    return _attend(q, kv_gathered, attn_sink, topk_idxs, scale)
 
-    # 3. Compute attention scores
-    # q: [batch, seq_q, num_heads, head_dim]
-    # kv_gathered: [batch, seq_q, topk, head_dim]
-    # scores: [batch, seq_q, num_heads, topk]
-    q_scaled = q * scale
-    scores = torch.einsum('bqhd,bqkd->bqhk', q_scaled, kv_gathered)
 
-    # 4. Mask invalid positions
-    scores = scores.masked_fill(~valid_mask.unsqueeze(2), float('-inf'))
-
-    # 5. Add attention sink
-    # V4.1 kernel: sink 在 softmax 时加入分母，但不贡献输出
-    # 实现方式：在 topk 维度扩展一个位置用于 sink
-    # attn_sink: [num_heads] → [1, 1, num_heads, 1]
-    attn_sink_expanded = attn_sink.view(1, 1, num_heads, 1)
-    scores_with_sink = torch.cat([scores, attn_sink_expanded.expand(batch, seq_q, -1, 1)], dim=-1)
-    # scores_with_sink: [batch, seq_q, num_heads, topk+1]
-
-    # 6. Softmax
-    attn_weights = F.softmax(scores_with_sink, dim=-1)
-    # attn_weights: [batch, seq_q, num_heads, topk+1]
-
-    # 7. 分离 sink 权重和 KV 权重
-    kv_weights = attn_weights[..., :topk]  # [batch, seq_q, num_heads, topk]
-    # sink_weights = attn_weights[..., topk:]  # [batch, seq_q, num_heads, 1] - 不需要使用
-
-    # 8. Weighted sum（V = K，使用 kv_gathered）
-    # kv_weights: [batch, seq_q, num_heads, topk]
-    # kv_gathered: [batch, seq_q, topk, head_dim]
-    # output: [batch, seq_q, num_heads, head_dim]
-    output = torch.einsum('bqhk,bqkd->bqhd', kv_weights, kv_gathered)
-
-    return output
+def _attend(q, kv_gathered, attn_sink, topk_idxs, scale):
+    """每行同时归一化所有可见位置与 sink，只有可见 KV 参与输出加权。"""
+    batch, seq_q, num_heads, _ = q.shape
+    scores = torch.einsum("bqhd,bqkd->bqhk", q * scale, kv_gathered)
+    scores = scores.masked_fill(topk_idxs.unsqueeze(2) < 0, -torch.inf)
+    # 即使整行都不可见，sink 仍为 softmax 提供唯一有限值，因而输出为零。
+    sink = attn_sink.view(1, 1, num_heads, 1).expand(batch, seq_q, -1, 1)
+    weights = F.softmax(torch.cat((scores, sink), dim=-1), dim=-1)
+    return torch.einsum("bqhk,bqkd->bqhd", weights[..., :-1], kv_gathered)
 
 
 def sparse_attn(
@@ -87,9 +62,31 @@ def sparse_attn(
     topk_idxs: torch.Tensor,
     softmax_scale: float,
 ) -> torch.Tensor:
-    """
-    V4.1 sparse attention 的 PyTorch 实现
+    """按查询分块。每行保留完整候选和一次 sink 归一化，不改变稀疏索引的顺序。"""
+    row_bytes = q.size(0) * topk_idxs.size(-1) * kv.size(-1) * kv.element_size()
+    if q.size(1) * row_bytes <= _KV_BLOCK_BYTES:
+        return sparse_attn_pytorch(q, kv, attn_sink, topk_idxs, softmax_scale)
 
-    与 V4.1 kernel.py (line 392-403) 接口完全一致
-    """
-    return sparse_attn_pytorch(q, kv, attn_sink, topk_idxs, softmax_scale)
+    # 整块用 2 的幂行数，减少不规则矩阵形状引起的舍入差异，末块只算剩余查询。
+    max_rows = max(1, _KV_BLOCK_BYTES // row_bytes)
+    block_size = 1 << (max_rows.bit_length() - 1)
+    # 训练时只保存原始 KV 与索引。否则 autograd 会一直持有所有块展开的 KV。
+    recompute = torch.is_grad_enabled() and (q.requires_grad or kv.requires_grad or attn_sink.requires_grad)
+    outputs = []
+    for start in range(0, q.size(1), block_size):
+        rows = slice(start, start + block_size)
+        queries, indices = q[:, rows], topk_idxs[:, rows]
+        if recompute:
+            # 训练沿用直接索引的反向累加顺序，避免 gather 在确定性反向中的额外开销。
+            out = checkpoint(
+                sparse_attn_pytorch, queries, kv, attn_sink, indices, softmax_scale,
+                use_reentrant=False, preserve_rng_state=False,
+            )
+        else:
+            # 只展平每个样本内的查询和候选，沿连续通道整行读取，索引在通道维用零步长广播。
+            take = indices.clamp_min(0).long().flatten(1).unsqueeze(-1).expand(-1, -1, kv.size(-1))
+            gathered = kv.gather(1, take).unflatten(1, indices.shape[1:])
+            out = _attend(queries, gathered, attn_sink, indices, softmax_scale)
+            del gathered
+        outputs.append(out)
+    return torch.cat(outputs, dim=1)

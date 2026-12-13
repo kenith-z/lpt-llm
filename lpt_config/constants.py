@@ -25,40 +25,30 @@ MODEL_NAME_EN = "Ling Pre-trained Transformer v2"
 MODEL_NAME_ZH = "灵预 v2"
 
 
-# 最小开发规格：用于 CPU smoke、单元测试和快速验证结构连通性。
+# 开发档保留原命名，其余规格按 Dense 模型的物理参数量命名。
 LPT_V2_DEV_TINY_PRESET = "lpt_v2_dev_tiny"
-# 小规格：保留多层、多 expert 形态，用于低成本实验。
-LPT_V2_SMALL_PRESET = "lpt_v2_small"
-# 小型主训练规格：当前默认主线规格，兼顾可训练性和资源占用。
-LPT_V2_SMALL_BASE_PRESET = "lpt_v2_small_base"
-# base 规格：用于较完整的正式实验和扩大参数量验证。
-LPT_V2_BASE_PRESET = "lpt_v2_base"
-# large 规格：用于后续放大验证，不作为默认 smoke 目标。
-LPT_V2_LARGE_PRESET = "lpt_v2_large"
+LPT_V2_1B_PRESET = "lpt_v2_1b"
+LPT_V2_3B_PRESET = "lpt_v2_3b"
+LPT_V2_6B_PRESET = "lpt_v2_6b"
+LPT_V2_9B_PRESET = "lpt_v2_9b"
 # 默认规格必须与 README/help 中的 v2 主线保持一致。
 DEFAULT_MODEL_SIZE_PRESET = LPT_V2_DEV_TINY_PRESET
 
-# bootstrap profile：最小可运行主干，用于排除 MoE/状态辅助模块之外的基础问题。
+# bootstrap profile：最小可运行主干，用于验证无辅助状态的基础路径。
 LPT_V2_BOOTSTRAP_PROFILE = "lpt_v2_bootstrap"
-# SDPA local profile：使用 PyTorch SDPA 和 dense KV，验证局部 attention 基线。
-LPT_V2_SDPA_LOCAL_PROFILE = "lpt_v2_sdpa_local"
 # Paged KV profile：打开 paged KV，但关闭辅助状态，用于隔离缓存后端影响。
 LPT_V2_PAGED_KV_PROFILE = "lpt_v2_paged_kv"
 # Assist profile：默认 profile，启用 Paged KV 与 RetNetAssist。
 LPT_V2_ASSIST_PROFILE = "lpt_v2_assist"
-# Base profile：启用更接近正式规格的 MoE/RetNetAssist 组合。
-LPT_V2_BASE_PROFILE = "lpt_v2_base"
-# Memory profile：在 base profile 基础上启用 xLSTMAssist。
+# Memory profile：在 Assist profile 基础上启用 xLSTMAssist。
 LPT_V2_MEMORY_PROFILE = "lpt_v2_memory"
 # workflow 和评测未显式指定 profile 时使用的默认 profile。
 DEFAULT_PROFILE = LPT_V2_ASSIST_PROFILE
 # 基线评测按该顺序展开 profile，保证报告中横向对照顺序稳定。
 LPT_V2_BASELINE_PROFILES = (
     LPT_V2_BOOTSTRAP_PROFILE,
-    LPT_V2_SDPA_LOCAL_PROFILE,
     LPT_V2_PAGED_KV_PROFILE,
     LPT_V2_ASSIST_PROFILE,
-    LPT_V2_BASE_PROFILE,
     LPT_V2_MEMORY_PROFILE,
 )
 
@@ -192,8 +182,8 @@ DEFAULT_LORA_RANK = 8
 DEFAULT_LORA_ALPHA = 16.0
 # LoRA adapter dropout，降低小样本 SFT 过拟合风险。
 DEFAULT_LORA_DROPOUT = 0.05
-# 默认注入 LoRA 的 attention 线性层集合。
-DEFAULT_LORA_TARGET_MODULES = ("q_proj", "k_proj", "v_proj", "o_proj")
+# MLA 的 Q 两级投影、共享 KV 和最终输出投影。分组输出权重 wo_a 直接参与张量运算。
+DEFAULT_LORA_TARGET_MODULES = ("wq_a", "wq_b", "wkv", "wo_b")
 
 # 默认启用采样；关闭时推理入口会走贪心解码。
 DEFAULT_GENERATION_DO_SAMPLE = True

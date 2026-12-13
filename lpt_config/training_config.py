@@ -7,6 +7,14 @@ import json
 import math
 from pathlib import Path
 
+from .constants import (
+    LPT_V2_DEV_TINY_PRESET,
+    LPT_V2_1B_PRESET,
+    LPT_V2_3B_PRESET,
+    LPT_V2_6B_PRESET,
+    LPT_V2_9B_PRESET,
+)
+
 
 @dataclass(frozen=True)
 class TrainingOptimizationConfig:
@@ -67,10 +75,10 @@ TRAINING_OPT_LARGE = TrainingOptimizationConfig(sspu_segment_size=2048)
 def get_training_optimization_preset(model_size_preset: str) -> TrainingOptimizationConfig:
     """按结构规格选择独立策略，未知规格明确报错。"""
     presets = {
-        "lpt_v2_dev_tiny": TRAINING_OPT_DEV_TINY,
-        "lpt_v2_small": TRAINING_OPT_SMALL,
-        "lpt_v2_small_base": TRAINING_OPT_BASE,
-        "lpt_v2_base": TRAINING_OPT_BASE,
-        "lpt_v2_large": TRAINING_OPT_LARGE,
+        LPT_V2_DEV_TINY_PRESET: TRAINING_OPT_DEV_TINY,
+        LPT_V2_1B_PRESET: TRAINING_OPT_SMALL,
+        LPT_V2_3B_PRESET: TRAINING_OPT_BASE,
+        LPT_V2_6B_PRESET: TRAINING_OPT_BASE,
+        LPT_V2_9B_PRESET: TRAINING_OPT_LARGE,
     }
     return presets[model_size_preset]

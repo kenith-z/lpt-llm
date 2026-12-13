@@ -13,23 +13,21 @@ from .checkpoint_v2 import (
 from .model_v2 import (
     LPTBlockV2,
     LPTV2,
-    LocalAttentionMixerV2,
+    MLALocalAttentionMixer,
     PagedKVCache,
     QOnlyRetNetAdapter,
     RetNetContextAdapter,
     SharedRetNetAssist,
-    SwiGLUMoE,
+    DenseSwiGLU,
 )
-from .parameter_count import MoEAwareParameterReport, estimate_moe_aware_parameter_counts
+from .parameter_count import DenseParameterReport, estimate_parameter_counts
 from .position_encoding import LongRoPE2RotaryPositionEncoding, build_rotary_position_encoding
 from .state_v2 import (
     ATTENTION_LAYER_STATE_V2_TYPE,
-    MOE_LAYER_STATE_TYPE,
     RETNET_ASSIST_STATE_TYPE,
     XLSTM_MEMORY_STATE_TYPE,
     AttentionLayerState,
     LayerStateV2,
-    MoELayerState,
     PagedKVReference,
     RetNetAssistState,
     StateReleaseMetadata,

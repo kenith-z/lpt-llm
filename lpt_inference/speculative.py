@@ -131,7 +131,7 @@ def speculative_decode(
         # 最后一个有效前缀位置，不能直接使用物理序列的最后一列。
         logits, hidden = _select_prefix_outputs(
             logits, hidden, attention_mask, input_ids.size(1), batch_size,
-            compact_padding=bool(model.config.use_mla and model.config.sparse_attention_enabled),
+            compact_padding=model.config.sparse_attention_enabled,
         )
 
         sequence = input_ids

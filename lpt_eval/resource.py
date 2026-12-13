@@ -91,9 +91,6 @@ class ResourceReport:
             f"| xlstm_effective_beta_mean | {metrics['xlstm_effective_beta_mean']:.8f} |",
             f"| xlstm_memory_norm_mean | {metrics['xlstm_memory_norm_mean']:.6f} |",
             f"| xlstm_adapter_delta_norm_mean | {metrics['xlstm_adapter_delta_norm_mean']:.6f} |",
-            f"| router_entropy_mean | {metrics['router_entropy_mean']:.6f} |",
-            f"| load_balance_loss_mean | {metrics['load_balance_loss_mean']:.6f} |",
-            f"| router_z_loss_mean | {metrics['router_z_loss_mean']:.6f} |",
             "",
             "## Layer Time",
             "",
@@ -128,24 +125,6 @@ def _state_bytes(states):
             memory = state.xlstm_memory.memory
             xlstm_bytes += int(memory.numel() * memory.element_size())
     return retnet_bytes, len(seen_retnet_slots), xlstm_bytes
-
-
-def _router_metrics(states):
-    """汇总 MoE router 观测指标。"""
-    entropies = []
-    load_losses = []
-    z_losses = []
-    for state in states:
-        if state.moe is None:
-            continue
-        if state.moe.router_entropy is not None:
-            entropies.append(float(state.moe.router_entropy))
-        if state.moe.load_balance_loss is not None:
-            load_losses.append(float(state.moe.load_balance_loss))
-        if state.moe.router_z_loss is not None:
-            z_losses.append(float(state.moe.router_z_loss))
-    mean = lambda values: 0.0 if not values else sum(values) / len(values)
-    return mean(entropies), mean(load_losses), mean(z_losses)
 
 
 def _xlstm_observability(states):
@@ -319,7 +298,6 @@ def run_lpt_v2_resource_report(
         retnet_alpha_k,
         retnet_alpha_context,
     ) = _retnet_observability(decode_states)
-    router_entropy, load_balance_loss, router_z_loss = _router_metrics(decode_states)
     xlstm_effective_beta, xlstm_memory_norm, xlstm_adapter_delta_norm = _xlstm_observability(decode_states)
     peak_memory_bytes = 0
     if target_device.type == "cuda":
@@ -370,9 +348,6 @@ def run_lpt_v2_resource_report(
         "xlstm_effective_beta_mean": float(xlstm_effective_beta),
         "xlstm_memory_norm_mean": float(xlstm_memory_norm),
         "xlstm_adapter_delta_norm_mean": float(xlstm_adapter_delta_norm),
-        "router_entropy_mean": float(router_entropy),
-        "load_balance_loss_mean": float(load_balance_loss),
-        "router_z_loss_mean": float(router_z_loss),
         "logits_shape": list(logits.shape),
         "decode_logits_shape": list(decode_logits.shape),
     }

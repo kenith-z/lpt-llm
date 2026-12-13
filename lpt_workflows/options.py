@@ -13,6 +13,7 @@ from lpt_config import (
     GenerationConfig,
     TrainingOptimizationConfig,
 )
+from lpt_config.constants import REASONING_EFFORT_LEVELS
 
 DEFAULT_TRAINING_RECIPE = BaseTrainingRecipeConfig()
 
@@ -41,6 +42,7 @@ def build_generation_config_from_args(
     """从 CLI 生成 GenerationConfig。"""
     generation = GenerationConfig()
     return GenerationConfig(
+        reasoning_effort=getattr(args, "reasoning_effort", generation.reasoning_effort),
         do_sample=not args.greedy,
         temperature=args.temperature,
         top_k=args.top_k,
@@ -70,6 +72,7 @@ def add_generation_arguments(parser):
     parser.add_argument("--greedy", action="store_true", help="使用贪心解码。")
     parser.add_argument("--repetition-penalty", type=float, default=generation.repetition_penalty, help="重复惩罚。")
     parser.add_argument("--repetition-window-size", type=int, default=generation.repetition_window_size, help="重复惩罚窗口。")
+    parser.add_argument("--reasoning-effort", choices=REASONING_EFFORT_LEVELS, default=generation.reasoning_effort, help="推理强度，按档位设置思考模式、思考预算和采样参数（默认 %(default)s）。")
     parser.add_argument("--thinking-mode", choices=("off", "on", "auto"), default=None, help="原生 thinking 模式；不传时由入口按模型阶段决定。")
     parser.add_argument("--thinking-visibility", choices=("hidden", "visible"), default=None, help="是否返回/展示 thinking；不传时由入口按模型阶段决定。")
     parser.add_argument("--max-thinking-tokens", type=int, default=generation.max_thinking_tokens, help="thinking=on/auto 时最多生成的思考 token 数。")

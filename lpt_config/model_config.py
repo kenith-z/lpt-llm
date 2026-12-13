@@ -8,59 +8,27 @@ from pathlib import Path
 
 from .constants import (
     DEFAULT_MODEL_SIZE_PRESET,
-    LPT_V2_BASE_PRESET,
     LPT_V2_DEV_TINY_PRESET,
-    LPT_V2_LARGE_PRESET,
-    LPT_V2_SMALL_PRESET, LPT_V2_SMALL_BASE_PRESET,
+    LPT_V2_1B_PRESET,
+    LPT_V2_3B_PRESET,
+    LPT_V2_6B_PRESET,
+    LPT_V2_9B_PRESET,
 )
 
 
 # 写入快照时记录的 ModelConfig schema 版本。
-MODEL_CONFIG_SCHEMA_VERSION = 5
-# MoE expert 参数采用按 expert 维度堆叠的 grouped GEMM 权重布局。
-MOE_EXPERT_WEIGHT_LAYOUT = "grouped_stacked_v1"
+MODEL_CONFIG_SCHEMA_VERSION = 7
 # LPT v2 独立分支架构标识，是 v2 checkpoint 与配置的主入口。
 LPT_V2_ARCHITECTURE_VERSION = "lpt_v2"
-# LPT v2 block 类型，约束每层使用 Attention 主干 + RetNetAssist Q adapter。
-LPT_V2_BLOCK_TYPE = "lpt_attention_retnet_q_adapter"
-# LPT v2 sequence mixer 模式，描述局部 Attention 与 RetNet Q-only 辅助的组合语义。
-LPT_V2_SEQUENCE_MIXER_MODE = "local_attention_with_retnet_q_adapter"
-# 参数量统计策略，要求按 MoE 物理参数和激活参数分别计数。
-PARAMETER_COUNT_POLICY_MOE_AWARE = "moe_aware"
+PARAMETER_COUNT_POLICY_DENSE = "dense"
 # 参数量报告固定输出口径，保证实验报告可横向比较。
 PARAMETER_COUNT_MODES = (
     "total_physical_params",
     "active_params_per_token",
     "shared_params",
-    "expert_params",
-    "router_params",
+    "ffn_params",
     "adapter_params",
     "state_runtime_bytes",
-)
-# LPT v2 block 类型布局值：Attention 层。
-ATTENTION_BLOCK_TYPE = "attention"
-# Attention 后端：FlashAttention-3，后续性能评估用扩展后端。
-FLASH_ATTENTION_3_BACKEND = "flash_attention_3"
-# Attention 后端：FlashAttention-2，后续性能评估用扩展后端。
-FLASH_ATTENTION_2_BACKEND = "flash_attention_2"
-# Attention 后端：PyTorch SDPA，当前 v2 定型默认后端。
-SDPA_ATTENTION_BACKEND = "sdpa"
-# Attention 后端策略：自动按优先级和能力选择。
-AUTO_ATTENTION_BACKEND_POLICY = "auto"
-# v2 后端选择器允许识别的具体 Attention 后端。
-SUPPORTED_ATTENTION_BACKENDS = (
-    FLASH_ATTENTION_3_BACKEND,
-    FLASH_ATTENTION_2_BACKEND,
-    SDPA_ATTENTION_BACKEND,
-)
-# v2 后端选择器允许的策略值，包含 auto 与固定后端。
-SUPPORTED_ATTENTION_BACKEND_POLICIES = (
-    AUTO_ATTENTION_BACKEND_POLICY,
-    *SUPPORTED_ATTENTION_BACKENDS,
-)
-# auto 策略下的默认后端尝试顺序；v2 当前定型为 SDPA-only，避免环境差异静默切换 FA。
-DEFAULT_ATTENTION_BACKEND_PRIORITY = (
-    SDPA_ATTENTION_BACKEND,
 )
 # v2 正式缓存后端：Paged KV。
 PAGED_KV_CACHE_BACKEND = "paged_kv"
@@ -84,21 +52,11 @@ LONGROPE2_EMBEDDING_MODES = (
 THINKING_CONTROL_SCHEMA_VERSION = 1
 THINKING_MODE_COUNT = 3
 THINKING_CHANNEL_COUNT = 3
-# 默认 v2 tiny 层类型布局；v2 主干全部是 Attention block。
-DEFAULT_LAYER_BLOCK_TYPES = (
-    ATTENTION_BLOCK_TYPE,
-    ATTENTION_BLOCK_TYPE,
-    ATTENTION_BLOCK_TYPE,
-    ATTENTION_BLOCK_TYPE,
-)
 # 从 JSON/list 恢复时需要规范化为 tuple 的 ModelConfig 字段。
 _LIST_LIKE_MODEL_CONFIG_FIELDS = (
-    "layer_block_types",
-    "layer_state_group_ids",
     "parameter_count_modes",
     "longrope2_long_factors",
     "longrope2_mscale_factors",
-    "attention_backend_priority",
     "retnet_assist_selected_layers",
     "xlstm_memory_adapter_beta_range",
     "xlstm_memory_selected_layers",
@@ -110,59 +68,76 @@ _LIST_LIKE_MODEL_CONFIG_FIELDS = (
     "dspark_target_layer_ids",
 )
 
-# LPT v2 规格预设表；每个 preset 只负责生成初始完整 ModelConfig。
+# 按 129280 词表、绑定输入输出权重、启用 MTP 和 mHC 时的实际参数量校准。
+# 共享 128 维非旋转通道与 64 维 RoPE 通道，Q 秩为隐藏宽度的一半。
 LPT_V2_MODEL_SIZE_PRESETS = {
-    # 默认开发规格：层数和隐藏维度最小，适合快速单元测试。
     LPT_V2_DEV_TINY_PRESET: {
         "num_layers": 4,
-        "num_heads": 4,
-        "num_kv_heads": 2,
-        "head_dim": 192,  # V4.1 MLA: qk_nope_head_dim(128) + qk_rope_head_dim(64)
-        "moe_num_experts": 2,
-        "moe_top_k": 1,
+        "num_heads": 3,
+        "head_dim": 192,
+        "q_lora_rank": 288,
+        "o_lora_rank": 160,
+        "o_groups": 1,
+        "intermediate_size": 2048,
+        "attention_window_size": 256,
+        "sparse_index_n_heads": 3,
+        "sparse_index_topk": 32,
+        "dspark_markov_rank": 32,
+    },
+    LPT_V2_1B_PRESET: {
+        "num_layers": 24,
+        "num_heads": 8,
+        "head_dim": 192,
+        "q_lora_rank": 768,
+        "o_lora_rank": 512,
+        "o_groups": 2,
+        "intermediate_size": 5760,
         "attention_window_size": 512,
+        "sparse_index_n_heads": 8,
+        "sparse_index_topk": 32,
+        "dspark_markov_rank": 64,
     },
-    # 小规格验证：保留多层和多 expert 形态，成本仍较低。
-    LPT_V2_SMALL_PRESET: {
-        "num_layers": 12,
-        "num_heads": 12,
-        "num_kv_heads": 4,
-        "head_dim": 192,  # V4.1 MLA: qk_nope_head_dim(128) + qk_rope_head_dim(64)
-        "moe_num_experts": 4,
-        "moe_top_k": 2,
-        "attention_window_size": 2048,
-    },
-    # 小规格主训练规格：用于 base 级别正式实验。
-    LPT_V2_SMALL_BASE_PRESET: {
-        "num_layers": 24,
+    LPT_V2_3B_PRESET: {
+        "num_layers": 26,
         "num_heads": 16,
-        "num_kv_heads": 4,
-        "head_dim": 192,  # V4.1 MLA: qk_nope_head_dim(128) + qk_rope_head_dim(64)
-        "moe_num_experts": 6,
-        "moe_top_k": 2,
+        "head_dim": 192,
+        "q_lora_rank": 1536,
+        "o_lora_rank": 512,
+        "o_groups": 4,
+        "intermediate_size": 8448,
+        "attention_window_size": 512,
+        "sparse_index_n_heads": 16,
+        "sparse_index_topk": 64,
+        "dspark_markov_rank": 128,
+    },
+    LPT_V2_6B_PRESET: {
+        "num_layers": 34,
+        "num_heads": 20,
+        "head_dim": 192,
+        "q_lora_rank": 1920,
+        "o_lora_rank": 512,
+        "o_groups": 4,
+        "intermediate_size": 11520,
+        "attention_window_size": 1024,
+        "sparse_index_n_heads": 20,
+        "sparse_index_topk": 64,
+        "dspark_markov_rank": 128,
+    },
+    LPT_V2_9B_PRESET: {
+        "num_layers": 40,
+        "num_heads": 24,
+        "head_dim": 192,
+        "q_lora_rank": 2304,
+        "o_lora_rank": 640,
+        "o_groups": 4,
+        "intermediate_size": 12032,
         "attention_window_size": 2048,
-    },
-    # 主训练规格：用于 base 级别正式实验。
-    LPT_V2_BASE_PRESET: {
-        "num_layers": 24,
-        "num_heads": 16,
-        "num_kv_heads": 4,
-        "head_dim": 192,  # V4.1 MLA: qk_nope_head_dim(128) + qk_rope_head_dim(64)
-        "moe_num_experts": 8,
-        "moe_top_k": 2,
-        "attention_window_size": 4096,
-    },
-    # 扩展规格：更深更宽，用于后续放大验证。
-    LPT_V2_LARGE_PRESET: {
-        "num_layers": 32,
-        "num_heads": 32,
-        "num_kv_heads": 8,
-        "head_dim": 192,  # V4.1 MLA: qk_nope_head_dim(128) + qk_rope_head_dim(64)
-        "moe_num_experts": 8,
-        "moe_top_k": 2,
-        "attention_window_size": 4096,
+        "sparse_index_n_heads": 24,
+        "sparse_index_topk": 128,
+        "dspark_markov_rank": 256,
     },
 }
+
 # 默认 preset 展开后的尺寸字段；ModelConfig 字段默认值直接读取这里，保证默认构造与 preset 表一致。
 DEFAULT_MODEL_SIZE_PRESET_VALUES = LPT_V2_MODEL_SIZE_PRESETS[DEFAULT_MODEL_SIZE_PRESET]
 
@@ -274,65 +249,41 @@ class ModelConfig:
 
     # 记录当前配置来自哪个 LPT v2 规格预设；checkpoint 会保存展开后的完整字段和该标识。
     model_size_preset: str = DEFAULT_MODEL_SIZE_PRESET
-    # 项目默认规格标识，用于明确无参构造时应走 dev tiny。
+    # 项目默认规格标识，与无参构造使用的预设保持一致。
     default_model_size_preset: str = DEFAULT_MODEL_SIZE_PRESET
-    # 参数量统计策略；当前固定为 MoE-aware，区分物理参数与每 token 激活参数。
-    parameter_count_policy: str = PARAMETER_COUNT_POLICY_MOE_AWARE
+    # 参数报告按稠密前馈层统计。
+    parameter_count_policy: str = PARAMETER_COUNT_POLICY_DENSE
     # 参数量报告需要输出的统计维度集合。
     parameter_count_modes: tuple[str, ...] = field(default_factory=lambda: PARAMETER_COUNT_MODES)
     # 写入配置快照的当前模型架构名称。
     architecture_version: str = LPT_V2_ARCHITECTURE_VERSION
-    # v2 block 结构标识，描述每层使用 Attention 主干加 RetNetAssist Q adapter。
-    block_type: str = LPT_V2_BLOCK_TYPE
-    # sequence mixer 语义标识，约束主干为局部 Attention + RetNet Q-only 辅助。
-    sequence_mixer_mode: str = LPT_V2_SEQUENCE_MIXER_MODE
 
     # Transformer block 层数。
     num_layers: int = DEFAULT_MODEL_SIZE_PRESET_VALUES["num_layers"]
     # Attention query 头数。
     num_heads: int = DEFAULT_MODEL_SIZE_PRESET_VALUES["num_heads"]
-    # GQA 的 key/value 头数。
-    num_kv_heads: int = DEFAULT_MODEL_SIZE_PRESET_VALUES["num_kv_heads"]
     # 单个 attention head 的维度。
     head_dim: int = DEFAULT_MODEL_SIZE_PRESET_VALUES["head_dim"]
     # 隐藏层宽度；为空时由 num_heads * head_dim 推导。
     hidden_size: int | None = None
-    # 词表大小（从 tokenizer 读取）
-    vocab_size: int = 128000
-    # MLA (Multi-head Latent Attention) 开关；启用后使用低秩 Q/KV 投影。
-    use_mla: bool = True
-    # V4.1 MLA Q 低秩维度；标准配置 1536。
-    q_lora_rank: int = 1536
-    # V4.1 MLA O 低秩维度；分组低秩输出投影。
-    o_lora_rank: int = 512
-    # V4.1 MLA O 分组数；分组低秩输出投影。
-    o_groups: int = 4
+    # 预设参数量采用项目分词器的完整词表，实际建模仍以传入词表为准。
+    vocab_size: int = 129280
+    # MLA 查询投影秩。
+    q_lora_rank: int = DEFAULT_MODEL_SIZE_PRESET_VALUES["q_lora_rank"]
+    # MLA 每组输出投影的秩。
+    o_lora_rank: int = DEFAULT_MODEL_SIZE_PRESET_VALUES["o_lora_rank"]
+    # MLA 输出投影的分组数。
+    o_groups: int = DEFAULT_MODEL_SIZE_PRESET_VALUES["o_groups"]
     # MLA RoPE 分离：不应用 RoPE 的 head 维度。
     qk_nope_head_dim: int = 128
     # MLA RoPE 分离：应用 RoPE 的 head 维度。
     qk_rope_head_dim: int = 64
     # LayerNorm/RMSNorm epsilon 值（V4.1 标准：1e-20）。
     layer_norm_eps: float = 1e-20
-    # CLA/KV 共享粒度；v2 固定为 1，表示 Attention 层不共享 KV。
-    cla_share_every_n_layers: int = 1
-    # 每层 block 类型；v2 必须全部为 attention。
-    layer_block_types: tuple[str, ...] = field(default_factory=lambda: DEFAULT_LAYER_BLOCK_TYPES)
-    # 层状态分组 id；为空时由层布局和 CLA 规则自动生成。
-    layer_state_group_ids: tuple[int | None, ...] | None = None
-    # Attention 后端选择策略，auto 表示按优先级和能力自动选择。
-    attention_backend_policy: str = AUTO_ATTENTION_BACKEND_POLICY
-    # auto 策略下的后端优先级。
-    attention_backend_priority: tuple[str, ...] = field(default_factory=lambda: DEFAULT_ATTENTION_BACKEND_PRIORITY)
     # 局部 Attention 滑动窗口大小。
     attention_window_size: int = DEFAULT_MODEL_SIZE_PRESET_VALUES["attention_window_size"]
-    # Attention 是否使用 causal mask；语言模型场景固定为 true。
-    attention_is_causal: bool = True
-    # Attention 位置编码类型；v2 固定为 LongRoPE2。
-    attention_position_encoding: str = "longrope2"
     # KV cache 后端；v2 正式路径使用 paged_kv。
     cache_backend: str = PAGED_KV_CACHE_BACKEND
-    # KV cache 保存范围；只缓存局部窗口内真实 token 的 K/V。
-    kv_cache_scope: str = "local_real_tokens_only"
     # Paged KV 单个 page/block 包含的 token 数。
     page_block_size: int = 256
     # 原生 Thinking 控制开关；通过结构化张量控制，不依赖自然文本标签。
@@ -385,30 +336,9 @@ class ModelConfig:
     retnet_kv_replacement: bool = False
     # 第 24/27 项约束：是否从 RetNetAssist 生成 attention logit bias；当前禁止。
     attention_logit_bias_from_retnet: bool = False
-    # FFN 类型；v2 使用 memory-augmented SwiGLU MoE。
-    ffn_type: str = "memory_augmented_swiglu_moe"
-    # 每层 MoE 的物理 expert 数。
-    moe_num_experts: int = DEFAULT_MODEL_SIZE_PRESET_VALUES["moe_num_experts"]
-    # 每 token 路由激活的 expert 数。
-    moe_top_k: int = DEFAULT_MODEL_SIZE_PRESET_VALUES["moe_top_k"]
-    # MoE 路由评分函数：softmax、sigmoid 或 sqrtsoftplus（V4.1 默认）。
-    moe_score_func: str = "sqrtsoftplus"
-    # 路由温度：scores 除以 gate_temp，值越小越确定。
-    moe_gate_temp: float = 1.0
-    # 路由缩放因子：最终权重乘以 route_scale。
-    moe_route_scale: float = 1.0
-    # 是否启用 per-expert bias（用于负载均衡，不影响最终权重）。
-    moe_gate_bias_enabled: bool = True
-    # MoE router logits dtype；固定 FP32 以保证路由稳定。
-    moe_router_dtype: str = "fp32"
-    # MoE expert 权重布局；schema v4 固定为 grouped GEMM 所需的堆叠布局。
-    moe_expert_weight_layout: str = MOE_EXPERT_WEIGHT_LAYOUT
-    # 是否启用 MoE load balance loss。
-    moe_load_balance_loss_enabled: bool = True
-    # 是否启用 router z-loss。
-    moe_router_z_loss_enabled: bool = True
-    # 第 21/23 项：Router 输入模式，控制是否读取 xLSTM memory 调制后的 x_ffn。
-    moe_router_input_mode: str = "memory_augmented_input"
+    # 所有层采用相同的稠密 SwiGLU，显式记录中间宽度以便严格恢复权重。
+    ffn_type: str = "dense_swiglu"
+    intermediate_size: int = DEFAULT_MODEL_SIZE_PRESET_VALUES["intermediate_size"]
     # 第 19 项：是否启用 FFN 侧 xLSTMAssist 记忆。
     xlstm_memory_enabled: bool = True
     # 第 19/21 项：xLSTMAssist 作用模式；当前作为 FFN 输入 adapter。
@@ -429,8 +359,6 @@ class ModelConfig:
     xlstm_memory_adapter_beta_policy: str = "fp32_sigmoid_clamped"
     # 第 21 项：xLSTM memory adapter beta 的有效取值范围。
     xlstm_memory_adapter_beta_range: tuple[float, float] = (1e-5, 1.0)
-    # 第 19 项约束：xLSTMAssist 是否作为 router 目标；必须为 false。
-    xlstm_memory_as_router_target: bool = False
     # 第 23 项：xLSTMAssist 状态粒度策略；与 every_4_layers 层策略保持一致。
     xlstm_memory_granularity: str = "every_4_layers"
     # 第 19/20 项：xLSTMAssist prefill 策略。
@@ -463,16 +391,8 @@ class ModelConfig:
     xlstm_memory_boundary_token_ids: tuple[int, ...] = field(default_factory=tuple)
     # 第 20 项：reset 动作；当前固定清零状态。
     xlstm_memory_reset_action: str = "zero_state"
-    # 第 19 项约束：xLSTMAssist 是否作为 MoE expert；必须为 false。
-    xlstm_memory_as_expert: bool = False
-    # 第 19 项约束：xLSTM expert 数量；v2 中必须为 0。
-    xlstm_expert_count: int = 0
     # 第 19 项约束：xLSTM 是否作为独立主干 block；必须为 false。
     xlstm_as_standalone_block: bool = False
-    # MoE router warmup 策略；当前只使用标准 balance 约束。
-    moe_router_warmup_policy: str = "standard_balance_only"
-    # 模型内部 dropout 概率。
-    dropout_rate: float = 0.0
     # RoPE/LongRoPE2 的 base 参数。
     rope_base: float = 10000.0
     # 原始上下文窗口长度，LongRoPE2 mixed/static 以此为基准。
@@ -507,14 +427,14 @@ class ModelConfig:
     sparse_attention_enabled: bool = True
     # KV 压缩比率（compress_ratio）；0 表示禁用压缩，>1 表示每 N 个 token 压缩为 1 个 latent
     sparse_compress_ratio: int = 4
-    # KV 压缩源层（kv_source_layers）；这些层执行压缩，其他层共享压缩结果
-    sparse_kv_source_layers: tuple[int, ...] = field(default_factory=lambda: (0, 2))
-    # 索引源层（index_source_layers）；这些层计算 topk 索引，其他层共享索引结果
-    sparse_index_source_layers: tuple[int, ...] = field(default_factory=lambda: (1, 3))
-    # Indexer 每个 query 选择的压缩位置数（index_topk）；dev_tiny 降低到 32
-    sparse_index_topk: int = 32
-    # Indexer 独立 attention 头数（index_n_heads）；dev_tiny 降低到 32
-    sparse_index_n_heads: int = 32
+    # 默认相邻两层共享压缩结果，偶数层生成 KV，下一层执行检索。
+    sparse_kv_source_layers: tuple[int, ...] | None = None
+    # 显式源层列表优先，空元组表示不配置索引层。
+    sparse_index_source_layers: tuple[int, ...] | None = None
+    # 每个查询至多选择的压缩位置数。
+    sparse_index_topk: int = DEFAULT_MODEL_SIZE_PRESET_VALUES["sparse_index_topk"]
+    # Indexer 独立打分的头数。
+    sparse_index_n_heads: int = DEFAULT_MODEL_SIZE_PRESET_VALUES["sparse_index_n_heads"]
     # Indexer 每个头的维度（index_head_dim）；保持 128
     sparse_index_head_dim: int = 128
     # 候选块源层 id（candidate_source_layer）；-1 表示禁用两级 topk
@@ -529,14 +449,14 @@ class ModelConfig:
     dspark_mtp_enabled: bool = True
     # MTP draft 层数（n_mtp_layers）；V4.1 标准值 1
     dspark_n_mtp_layers: int = 1
-    # Markov head 的低秩维度（markov_rank）；dev_tiny 降低到 128
-    dspark_markov_rank: int = 128
+    # Markov 预测头的低秩维度。
+    dspark_markov_rank: int = DEFAULT_MODEL_SIZE_PRESET_VALUES["dspark_markov_rank"]
     # Markov 初始化 scale
     dspark_markov_init_scale: float = 1e-3
     # Confidence 初始化 scale
     dspark_confidence_init_scale: float = 1e-3
-    # 采样目标层 id（从哪些层获取 draft token）；dev_tiny 4层，选最后2层
-    dspark_target_layer_ids: tuple[int, ...] = field(default_factory=lambda: (2, 3))
+    # 默认读取最后两层的隐藏状态，随预设深度和显式层数覆盖一起变化。
+    dspark_target_layer_ids: tuple[int, ...] | None = None
 
     # ========== mHC (Manifold-Constrained Hyper-Connections) ==========
     # 是否启用 mHC（流形约束超连接）。当前 v2 主线默认启用。
@@ -559,31 +479,17 @@ class ModelConfig:
             tuple(str(value) for value in _as_tuple(self.parameter_count_modes)),
         )
         object.__setattr__(self, "architecture_version", LPT_V2_ARCHITECTURE_VERSION)
-        object.__setattr__(self, "block_type", str(self.block_type))
-        object.__setattr__(self, "sequence_mixer_mode", str(self.sequence_mixer_mode))
         object.__setattr__(self, "num_layers", int(self.num_layers))
         object.__setattr__(self, "num_heads", int(self.num_heads))
-        object.__setattr__(self, "num_kv_heads", int(self.num_kv_heads))
         object.__setattr__(self, "head_dim", int(self.head_dim))
         object.__setattr__(self, "vocab_size", int(self.vocab_size))
-        object.__setattr__(self, "use_mla", bool(self.use_mla))
         object.__setattr__(self, "q_lora_rank", int(self.q_lora_rank))
         object.__setattr__(self, "o_lora_rank", int(self.o_lora_rank))
         object.__setattr__(self, "o_groups", int(self.o_groups))
         object.__setattr__(self, "qk_nope_head_dim", int(self.qk_nope_head_dim))
         object.__setattr__(self, "qk_rope_head_dim", int(self.qk_rope_head_dim))
-        object.__setattr__(self, "cla_share_every_n_layers", int(self.cla_share_every_n_layers))
-        object.__setattr__(self, "attention_backend_policy", str(self.attention_backend_policy))
-        object.__setattr__(
-            self,
-            "attention_backend_priority",
-            tuple(str(value) for value in _as_tuple(self.attention_backend_priority)),
-        )
         object.__setattr__(self, "attention_window_size", int(self.attention_window_size))
-        object.__setattr__(self, "attention_is_causal", bool(self.attention_is_causal))
-        object.__setattr__(self, "attention_position_encoding", str(self.attention_position_encoding))
         object.__setattr__(self, "cache_backend", str(self.cache_backend))
-        object.__setattr__(self, "kv_cache_scope", str(self.kv_cache_scope))
         object.__setattr__(self, "page_block_size", int(self.page_block_size))
         object.__setattr__(self, "thinking_control_enabled", bool(self.thinking_control_enabled))
         object.__setattr__(self, "thinking_control_schema_version", THINKING_CONTROL_SCHEMA_VERSION)
@@ -636,22 +542,8 @@ class ModelConfig:
             "attention_logit_bias_from_retnet",
             bool(self.attention_logit_bias_from_retnet),
         )
-        object.__setattr__(self, "ffn_type", str(self.ffn_type))
-        object.__setattr__(self, "moe_num_experts", int(self.moe_num_experts))
-        object.__setattr__(self, "moe_top_k", int(self.moe_top_k))
-        object.__setattr__(self, "moe_score_func", str(self.moe_score_func))
-        object.__setattr__(self, "moe_gate_temp", float(self.moe_gate_temp))
-        object.__setattr__(self, "moe_route_scale", float(self.moe_route_scale))
-        object.__setattr__(self, "moe_gate_bias_enabled", bool(self.moe_gate_bias_enabled))
-        object.__setattr__(self, "moe_router_dtype", str(self.moe_router_dtype))
-        object.__setattr__(self, "moe_expert_weight_layout", str(self.moe_expert_weight_layout))
-        object.__setattr__(
-            self,
-            "moe_load_balance_loss_enabled",
-            bool(self.moe_load_balance_loss_enabled),
-        )
-        object.__setattr__(self, "moe_router_z_loss_enabled", bool(self.moe_router_z_loss_enabled))
-        object.__setattr__(self, "moe_router_input_mode", str(self.moe_router_input_mode))
+        object.__setattr__(self, "ffn_type", "dense_swiglu")
+        object.__setattr__(self, "intermediate_size", int(self.intermediate_size))
         object.__setattr__(self, "xlstm_memory_enabled", bool(self.xlstm_memory_enabled))
         object.__setattr__(self, "xlstm_memory_mode", str(self.xlstm_memory_mode))
         object.__setattr__(self, "xlstm_memory_layers", str(self.xlstm_memory_layers))
@@ -671,11 +563,6 @@ class ModelConfig:
             self,
             "xlstm_memory_adapter_beta_range",
             tuple(float(value) for value in _as_tuple(self.xlstm_memory_adapter_beta_range)),
-        )
-        object.__setattr__(
-            self,
-            "xlstm_memory_as_router_target",
-            bool(self.xlstm_memory_as_router_target),
         )
         object.__setattr__(self, "xlstm_memory_granularity", str(self.xlstm_memory_granularity))
         object.__setattr__(self, "xlstm_memory_prefill_policy", str(self.xlstm_memory_prefill_policy))
@@ -716,11 +603,7 @@ class ModelConfig:
             tuple(int(value) for value in _as_tuple(self.xlstm_memory_boundary_token_ids)),
         )
         object.__setattr__(self, "xlstm_memory_reset_action", str(self.xlstm_memory_reset_action))
-        object.__setattr__(self, "xlstm_memory_as_expert", bool(self.xlstm_memory_as_expert))
-        object.__setattr__(self, "xlstm_expert_count", int(self.xlstm_expert_count))
         object.__setattr__(self, "xlstm_as_standalone_block", bool(self.xlstm_as_standalone_block))
-        object.__setattr__(self, "moe_router_warmup_policy", str(self.moe_router_warmup_policy))
-        object.__setattr__(self, "dropout_rate", float(self.dropout_rate))
         object.__setattr__(self, "rope_base", float(self.rope_base))
         object.__setattr__(self, "original_max_len", int(self.original_max_len))
         object.__setattr__(self, "longrope2_target_length", int(self.longrope2_target_length))
@@ -769,66 +652,27 @@ class ModelConfig:
                 )
             object.__setattr__(self, "hidden_size", normalized_hidden_size)
 
-        # MLA 配置验证
-        if self.use_mla:
-            if self.q_lora_rank <= 0:
-                raise ValueError("use_mla=True 时 q_lora_rank 必须为正整数。")
-            if self.o_lora_rank <= 0:
-                raise ValueError("use_mla=True 时 o_lora_rank 必须为正整数。")
-            if self.o_groups <= 0:
-                raise ValueError("use_mla=True 时 o_groups 必须为正整数。")
-            if self.qk_nope_head_dim <= 0:
-                raise ValueError("use_mla=True 时 qk_nope_head_dim 必须为正整数。")
-            if self.qk_rope_head_dim <= 0:
-                raise ValueError("use_mla=True 时 qk_rope_head_dim 必须为正整数。")
-            # 验证 head_dim 拆分
-            expected_qk_head_dim = self.qk_nope_head_dim + self.qk_rope_head_dim
-            if self.head_dim != expected_qk_head_dim:
-                raise ValueError(
-                    f"use_mla=True 时 head_dim ({self.head_dim}) 必须等于 "
-                    f"qk_nope_head_dim + qk_rope_head_dim ({expected_qk_head_dim})。"
-                )
-            # V4.1 分组验证
-            if (self.num_heads * self.head_dim) % self.o_groups != 0:
-                raise ValueError(
-                    f"use_mla=True 时 num_heads × head_dim ({self.num_heads * self.head_dim}) "
-                    f"必须能被 o_groups ({self.o_groups}) 整除。"
-                )
-
-        # MoE 路由配置验证
-        if self.moe_score_func not in ("softmax", "sigmoid", "sqrtsoftplus"):
+        # MLA 的 Q/K 均拆为非旋转与旋转两部分，输出投影按隐藏维度分组。
+        if self.q_lora_rank <= 0:
+            raise ValueError("q_lora_rank 必须为正整数。")
+        if self.o_lora_rank <= 0:
+            raise ValueError("o_lora_rank 必须为正整数。")
+        if self.o_groups <= 0:
+            raise ValueError("o_groups 必须为正整数。")
+        if self.qk_nope_head_dim <= 0:
+            raise ValueError("qk_nope_head_dim 必须为正整数。")
+        if self.qk_rope_head_dim <= 0:
+            raise ValueError("qk_rope_head_dim 必须为正整数。")
+        expected_qk_head_dim = self.qk_nope_head_dim + self.qk_rope_head_dim
+        if self.head_dim != expected_qk_head_dim:
             raise ValueError(
-                f"不支持的 moe_score_func: {self.moe_score_func}。"
-                f"可选值: softmax, sigmoid, sqrtsoftplus"
+                f"head_dim ({self.head_dim}) 必须等于 "
+                f"qk_nope_head_dim + qk_rope_head_dim ({expected_qk_head_dim})。"
             )
-        if self.moe_gate_temp <= 0:
-            raise ValueError("moe_gate_temp 必须为正数。")
-        if self.moe_route_scale <= 0:
-            raise ValueError("moe_route_scale 必须为正数。")
+        if self.hidden_size % self.o_groups != 0:
+            raise ValueError(f"hidden_size ({self.hidden_size}) 必须能被 o_groups ({self.o_groups}) 整除。")
 
-        normalized_layer_block_types = tuple(str(value) for value in self.layer_block_types)
-        if len(normalized_layer_block_types) != self.num_layers and normalized_layer_block_types == DEFAULT_LAYER_BLOCK_TYPES:
-            normalized_layer_block_types = tuple(ATTENTION_BLOCK_TYPE for _ in range(int(self.num_layers)))
-        if len(normalized_layer_block_types) != self.num_layers:
-            raise ValueError(
-                f"layer_block_types 长度 ({len(normalized_layer_block_types)}) "
-                f"必须等于 num_layers ({self.num_layers})。"
-            )
-        object.__setattr__(self, "layer_block_types", normalized_layer_block_types)
-
-        if self.layer_state_group_ids is not None:
-            normalized_group_ids = tuple(
-                None if value is None else int(value)
-                for value in self.layer_state_group_ids
-            )
-            if len(normalized_group_ids) != self.num_layers:
-                raise ValueError(
-                    f"layer_state_group_ids 长度 ({len(normalized_group_ids)}) "
-                    f"必须等于 num_layers ({self.num_layers})。"
-                )
-            object.__setattr__(self, "layer_state_group_ids", normalized_group_ids)
-
-        rotary_pairs = self.rotary_head_dim // 2
+        rotary_pairs = self.qk_rope_head_dim // 2
         if self.longrope2_long_factors is not None:
             if isinstance(self.longrope2_long_factors, (list, tuple)):
                 factors = tuple(float(value) for value in self.longrope2_long_factors)
@@ -862,12 +706,16 @@ class ModelConfig:
         object.__setattr__(
             self,
             "sparse_kv_source_layers",
-            tuple(int(v) for v in _as_tuple(self.sparse_kv_source_layers)),
+            tuple(range(0, self.num_layers, 2))
+            if self.sparse_kv_source_layers is None
+            else tuple(int(v) for v in _as_tuple(self.sparse_kv_source_layers)),
         )
         object.__setattr__(
             self,
             "sparse_index_source_layers",
-            tuple(int(v) for v in _as_tuple(self.sparse_index_source_layers)),
+            tuple(range(1, self.num_layers, 2))
+            if self.sparse_index_source_layers is None
+            else tuple(int(v) for v in _as_tuple(self.sparse_index_source_layers)),
         )
         object.__setattr__(self, "sparse_index_topk", int(self.sparse_index_topk))
         object.__setattr__(self, "sparse_index_n_heads", int(self.sparse_index_n_heads))
@@ -885,24 +733,15 @@ class ModelConfig:
         object.__setattr__(
             self,
             "dspark_target_layer_ids",
-            tuple(int(v) for v in _as_tuple(self.dspark_target_layer_ids)),
+            tuple(range(max(0, self.num_layers - 2), self.num_layers))
+            if self.dspark_target_layer_ids is None
+            else tuple(int(v) for v in _as_tuple(self.dspark_target_layer_ids)),
         )
 
         self._validate_lpt_v2_fields()
 
     def _validate_lpt_v2_fields(self):
         """校验 LPT v2 配置骨架，避免 checkpoint 写入互相冲突的语义。"""
-        if self.attention_backend_policy not in SUPPORTED_ATTENTION_BACKEND_POLICIES:
-            raise ValueError(
-                f"attention_backend_policy 必须是 {SUPPORTED_ATTENTION_BACKEND_POLICIES} 之一。"
-            )
-        unknown_backend_priority = sorted(
-            set(self.attention_backend_priority) - set(SUPPORTED_ATTENTION_BACKENDS)
-        )
-        if unknown_backend_priority:
-            raise ValueError(f"attention_backend_priority 包含未支持后端: {unknown_backend_priority}")
-        if not self.attention_backend_priority:
-            raise ValueError("attention_backend_priority 不能为空。")
         if self.attention_window_size <= 0:
             raise ValueError("attention_window_size 必须为正整数。")
         if self.cache_backend not in SUPPORTED_CACHE_BACKENDS:
@@ -949,14 +788,9 @@ class ModelConfig:
                 raise ValueError("retnet_adapter_alpha_q_init 不能为负数。")
             if self.retnet_context_adapter_enabled and self.retnet_context_adapter_alpha < 0:
                 raise ValueError("retnet_context_adapter_alpha 不能为负数。")
-        if self.moe_num_experts <= 0:
-            raise ValueError("moe_num_experts 必须为正整数。")
-        if self.moe_top_k <= 0 or self.moe_top_k > self.moe_num_experts:
-            raise ValueError("moe_top_k 必须在 1 到 moe_num_experts 之间。")
+        if self.intermediate_size <= 0:
+            raise ValueError("intermediate_size 必须为正整数。")
         if self.xlstm_memory_enabled:
-            if self.moe_router_input_mode not in {"memory_augmented_input", "ffn_norm_only_eval"}:
-                raise ValueError("moe_router_input_mode 必须是 memory_augmented_input 或 ffn_norm_only_eval。")
-
             if self.xlstm_memory_state_dim <= 0:
                 raise ValueError("xlstm_memory_state_dim 必须为正整数。")
             if self.xlstm_memory_adapter_rank <= 0:
@@ -1040,11 +874,6 @@ class ModelConfig:
                         f"有效范围 [0, {self.num_layers})。"
                     )
 
-    @property
-    def rotary_head_dim(self):
-        """MLA 仅旋转每个头的 RoPE 部分，普通注意力旋转整个头。"""
-        return self.qk_rope_head_dim if self.use_mla else self.head_dim
-
     def to_dict(self):
         """导出为可 JSON 序列化的字典。"""
         return asdict(self)
@@ -1121,16 +950,10 @@ def expand_lpt_v2_model_config_preset(preset=DEFAULT_MODEL_SIZE_PRESET):
         raise ValueError(f"未知 LPT v2 model_size_preset: {preset_name}")
     # preset_payload 是该规格的核心尺寸字段，返回时补齐 v2 必需结构字段。
     preset_payload = dict(LPT_V2_MODEL_SIZE_PRESETS[preset_name])
-    # num_layers 用于生成与层数一致的 v2 attention-only layer_block_types。
-    num_layers = int(preset_payload["num_layers"])
     return {
         "model_size_preset": preset_name,
         "default_model_size_preset": DEFAULT_MODEL_SIZE_PRESET,
         "architecture_version": LPT_V2_ARCHITECTURE_VERSION,
-        "block_type": LPT_V2_BLOCK_TYPE,
-        "sequence_mixer_mode": LPT_V2_SEQUENCE_MIXER_MODE,
-        "layer_block_types": tuple(ATTENTION_BLOCK_TYPE for _ in range(num_layers)),
-        "cla_share_every_n_layers": 1,
         **preset_payload,
     }
 
@@ -1176,9 +999,9 @@ def load_longrope2_factors_file(path):
 def build_longrope2_uniform_factors(config, sequence_length):
     """基于数据最长 token 长度生成一组确定性 bootstrap factors。"""
     # rotary_dims 是每个 head 参与 RoPE 的成对旋转维度数量。
-    rotary_dims = config.rotary_head_dim // 2
+    rotary_dims = config.qk_rope_head_dim // 2
     if rotary_dims <= 0:
-        raise ValueError("head_dim 必须至少包含一组 rotary 维度。")
+        raise ValueError("qk_rope_head_dim 必须至少包含一组旋转维度。")
     # coverage_length 取数据最长长度和目标长度的较大值，避免因子覆盖不足。
     coverage_length = max(int(sequence_length), int(config.longrope2_target_length))
     # factor 是 uniform bootstrap 缩放倍数。

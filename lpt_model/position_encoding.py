@@ -31,10 +31,10 @@ from .longrope import (
 )
 
 
-def _rotate_half(x):
-    """把最后一个维度拆成两半并交换符号，形成 RoPE 的旋转基元。"""
+def _rotate_pairs(x, cos, sin):
+    """按通道前后两半配对旋转，避免构造与输入等大的旋转副本。"""
     x1, x2 = x.chunk(2, dim=-1)
-    return torch.cat((-x2, x1), dim=-1)
+    return torch.cat((x1 * cos - x2 * sin, x2 * cos + x1 * sin), dim=-1)
 
 
 def _normalize_long_factors(head_dim, original_max_len, target_length, long_factors):
@@ -131,13 +131,13 @@ class LongRoPE2RotaryPositionEncoding(nn.Module):
         return sequence_length > self.original_max_len
 
     def _forward_cos_sin(self, embedding, q, position_ids, sequence_length=None):
-        """调用底层 LongRoPE 组件，取出 cos/sin 缓存。"""
+        """使用底层 LongRoPE 的半宽 cos/sin，按位置广播到各个头。"""
         seq_len = (
             int(sequence_length)
             if sequence_length is not None
             else int(position_ids.max().item()) + 1
         )
-        return embedding(q, position_ids, seq_len=seq_len)
+        return embedding.rotary_pairs(q, position_ids, seq_len=seq_len)
 
     def _lookup_mixed_cos_sin(self, q, position_ids, sequence_length=None):
         """mixed 模式下按 position_ids 划分原始窗口与长窗区域。"""
@@ -217,13 +217,13 @@ class LongRoPE2RotaryPositionEncoding(nn.Module):
         )
 
     def apply_to_query(self, q, position_ids, sequence_length=None):
-        """只对 Q 应用 RoPE，供单边注入路径复用。"""
+        """单独旋转一个张量，供索引 Q/K 和压缩 K 共用。"""
         cos, sin = self._lookup_cos_sin(
             q,
             position_ids,
             sequence_length=sequence_length,
         )
-        return (q * cos) + (_rotate_half(q) * sin)
+        return _rotate_pairs(q, cos, sin)
 
     def apply_to_query_and_key(self, q, k, position_ids, sequence_length=None):
         """同时对 Q/K 应用 RoPE，供标准 Attention 路径复用。"""
@@ -232,9 +232,7 @@ class LongRoPE2RotaryPositionEncoding(nn.Module):
             position_ids,
             sequence_length=sequence_length,
         )
-        q_out = (q * cos) + (_rotate_half(q) * sin)
-        k_out = (k * cos) + (_rotate_half(k) * sin)
-        return q_out, k_out
+        return _rotate_pairs(q, cos, sin), _rotate_pairs(k, cos, sin)
 
     def forward(self, q, k, position_ids, sequence_length=None):
         return self.apply_to_query_and_key(
@@ -252,7 +250,7 @@ def build_rotary_position_encoding(config, max_seq_len, *, embedding_mode=None):
     if embedding_mode is None:
         embedding_mode = config.longrope2_inference_embedding_mode
     return LongRoPE2RotaryPositionEncoding(
-        head_dim=config.rotary_head_dim,
+        head_dim=config.qk_rope_head_dim,
         max_seq_len=max_seq_len,
         base=config.rope_base,
         original_max_len=config.original_max_len,

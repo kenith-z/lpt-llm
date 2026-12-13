@@ -63,8 +63,7 @@ class MemoryAssistReport:
             f"| effective_beta | {metrics['effective_beta']:.8f} |",
             f"| memory_norm | {metrics['memory_norm']:.6f} |",
             f"| adapter_delta_norm | {metrics['adapter_delta_norm']:.6f} |",
-            f"| memory_vs_eval_switch_logit_delta_l2 | {metrics['memory_vs_eval_switch_logit_delta_l2']:.6f} |",
-            f"| router_entropy | {metrics['router_entropy']:.6f} |",
+            f"| memory_vs_no_memory_logit_delta_l2 | {metrics['memory_vs_no_memory_logit_delta_l2']:.6f} |",
             "",
             f"decision: `{metrics['decision']['status']}`",
             "",
@@ -117,11 +116,10 @@ def run_lpt_v2_memory_assist_report(
             **common_overrides,
         )
         memory_model = LPTV2(vocabulary_size, memory_config).to(device=target_device, dtype=target_dtype).eval()
-    eval_switch_config = memory_config.with_overrides(moe_router_input_mode="ffn_norm_only_eval")
-    eval_switch_model = LPTV2(vocabulary_size, eval_switch_config).to(device=target_device, dtype=target_dtype).eval()
-    eval_switch_model.load_state_dict(memory_model.state_dict(), strict=True)
-    # eval_switch_model 只关闭 Router/experts 对 memory adapter 输出的读取，状态更新仍继续，
-    # 因此两者 logit 差异可用于观察 adapter 是否真正影响 FFN 输入。
+    # 对照模型使用相同的权重和输入，只关闭 xLSTM 记忆，以隔离其对输出的影响。
+    no_memory_config = memory_config.with_overrides(xlstm_memory_enabled=False)
+    no_memory_model = LPTV2(vocabulary_size, no_memory_config).to(device=target_device, dtype=target_dtype).eval()
+    no_memory_model.load_state_dict(memory_model.state_dict(), strict=True)
 
     input_ids = build_deterministic_input(
         vocabulary_size,
@@ -132,8 +130,8 @@ def run_lpt_v2_memory_assist_report(
     )
     with torch.no_grad():
         memory_logits, memory_states = prefill(memory_model, input_ids, request_id="memory-report")
-        eval_logits, eval_states = prefill(eval_switch_model, input_ids, request_id="memory-report-eval")
-        decode_logits, decode_states = decode(memory_model,
+        no_memory_logits, _ = prefill(no_memory_model, input_ids, request_id="memory-report-no-memory")
+        _, decode_states = decode(memory_model,
             torch.tensor([[7]], dtype=torch.long, device=target_device),
             attention_mask=torch.ones(1, sequence_length + 1, dtype=torch.long, device=target_device),
             layer_states=memory_states,
@@ -168,8 +166,7 @@ def run_lpt_v2_memory_assist_report(
     boundary_state = _first_xlstm_state(boundary_states)
     special_state = _first_xlstm_state(special_states)
     session_state = _first_xlstm_state(session_states)
-    logit_delta_l2 = float((memory_logits.float() - eval_logits.float()).pow(2).mean().sqrt().detach().cpu())
-    router_entropy = 0.0 if decode_states[0].moe is None else float(decode_states[0].moe.router_entropy)
+    logit_delta_l2 = float((memory_logits.float() - no_memory_logits.float()).pow(2).mean().sqrt().detach().cpu())
     boundary_token_ids = tuple(getattr(memory_config, "xlstm_memory_boundary_token_ids", ()) or ())
     special_token_reset_configured = bool(boundary_token_ids)
     special_token_reset_ready = (
@@ -215,10 +212,8 @@ def run_lpt_v2_memory_assist_report(
         "effective_beta": 0.0 if decode_state is None else float(decode_state.effective_beta or 0.0),
         "memory_norm": 0.0 if decode_state is None else float(decode_state.memory_norm or 0.0),
         "adapter_delta_norm": 0.0 if decode_state is None else float(decode_state.adapter_delta_norm or 0.0),
-        "memory_vs_eval_switch_logit_delta_l2": logit_delta_l2,
-        "router_entropy": router_entropy,
+        "memory_vs_no_memory_logit_delta_l2": logit_delta_l2,
         "pool_metadata": memory_model.xlstm_memory_state_pool.to_runtime_metadata(),
-        "eval_switch_state_token_count": None if _first_xlstm_state(eval_states) is None else _first_xlstm_state(eval_states).token_count,
         "decision": {
             "status": "admit_instrumentation_only" if mechanism_ready else "close_or_debug",
             "reason": decision_reason,

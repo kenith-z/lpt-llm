@@ -1,7 +1,7 @@
 """V4.1 Sparse Attention Indexer 实现
 
 Indexer 为每个 query 选择 topk 个最相关的压缩位置：
-- 独立的小型 attention：fp4 量化的 Q/K
+- 独立的索引 Q/K 投影与分块打分
 - 通过 weights_proj 学习头权重组合
 - 支持两级 topk：候选块过滤 + 精细选择
 - 返回稀疏索引供 sparse_attn 使用
@@ -12,6 +12,10 @@ Indexer 为每个 query 选择 topk 个最相关的压缩位置：
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+
+# 每块 [批次, 查询, 头, 压缩组] 打分张量的元素预算，半精度下约 16 MiB。
+_SCORE_TILE_ELEMENTS = 8 * 1024 * 1024
 
 
 class Indexer(nn.Module):
@@ -159,13 +163,7 @@ class Indexer(nn.Module):
             # 转换为 [batch, 1, n_groups, rope_dim] 以匹配 RoPE 接口（单头）
             k_rope = k_rope.unsqueeze(1)  # [batch, 1, n_groups, rope_dim]
 
-            # 调用 rope_cache 计算 RoPE
-            _, k_rope = rope_cache(
-                k_rope,  # [batch, 1, n_groups, rope_dim]
-                k_rope,
-                compress_positions,
-                sequence_length=key_length,
-            )
+            k_rope = rope_cache.apply_to_query(k_rope, compress_positions, sequence_length=key_length)
             k_rope = k_rope.squeeze(1)  # [batch, n_groups, rope_dim]
 
             k = torch.cat([k_nope, k_rope], dim=-1)
@@ -198,85 +196,72 @@ class Indexer(nn.Module):
                 device=x.device, dtype=torch.long
             ).unsqueeze(0).expand(bsz, -1)
 
-        # 调用 rope_cache
-        _, q_rope = rope_cache(
-            q_rope,  # [batch, n_heads, seq_len, rope_dim]
-            q_rope,
-            position_ids,
-            sequence_length=query_length,
-        )
+        q_rope = rope_cache.apply_to_query(q_rope, position_ids, sequence_length=query_length)
 
         # 转换回 [batch, seq_len, n_heads, rope_dim]
         q_rope = q_rope.transpose(1, 2)
 
-        q = torch.cat([q_nope, q_rope], dim=-1)
+        q = torch.cat([q_nope, q_rope], dim=-1).to(dtype=index_k.dtype)
+        selected = self._select_topk(
+            x, q, index_k, start_pos, offset, segment_ids, attention_mask, shared_candidates,
+        )
+        return selected, index_k_cache if self.owns_k else None
 
-        # 4. 计算 attention score
-        # q: [batch, seq_len, n_heads, index_head_dim]
-        # index_k: [batch, n_compressed, index_head_dim]
-        # score: [batch, seq_len, n_heads, n_compressed]
-        # 修复dtype不匹配：确保q和index_k使用相同的dtype
-        q = q.to(dtype=index_k.dtype)
-        index_score = torch.einsum("bshd,btd->bsht", q, index_k)
-
-        # 5. 通过 weights_proj 组合头权重
-        # weights: [batch, seq_len, n_heads]
+    @torch.no_grad()
+    def _select_topk(self, x, q, index_k, start_pos, offset, segment_ids, attention_mask, shared_candidates):
+        """选择结果只有整数索引或布尔掩码，分块打分无需保留反向图。"""
+        bsz, seqlen, _ = x.shape
+        ratio = self.compress_ratio
+        end_pos = start_pos + seqlen
+        group_count = end_pos // ratio
         weights = self.weights_proj(x) * (self.softmax_scale * self.n_heads ** -0.5)
-
-        # ReLU + 加权求和
-        index_score = (index_score.relu_() * weights.unsqueeze(-1)).sum(dim=2)
-        # index_score: [batch, seq_len, n_compressed]
-
-        # 6. Causal masking：query 只能看到已完成的压缩组
         compress_lens = (torch.arange(start_pos + 1, end_pos + 1, device=x.device) // ratio).unsqueeze(-1)
-        index_score.masked_fill_(torch.arange(end_pos // ratio, device=x.device) >= compress_lens, -torch.inf)
+        group_positions = torch.arange(group_count, device=x.device)
+
         # 压缩组从全局位置 0 起算，外部元数据则以当前 token 结尾。
-        # 在两级 TopK 之前屏蔽异段组，避免无权访问的分数挤掉有效候选。
-        grouped_length = (end_pos // ratio) * ratio
+        grouped_length = group_count * ratio
         if segment_ids is not None:
             segments = F.pad(segment_ids, (end_pos - segment_ids.size(1), 0))
             groups = segments[:, :grouped_length].unflatten(1, (-1, ratio))
             group_id = groups[:, :, 0]
             same_segment = (groups == group_id.unsqueeze(-1)).all(-1) & group_id.ne(0)
-            visible = same_segment[:, None, :] & (group_id[:, None, :] == segment_ids[:, -seqlen:, None])
-            index_score.masked_fill_(~visible, -torch.inf)
+            query_segments = segment_ids[:, -seqlen:]
         if attention_mask is not None:
             # 无历史 mask 的常规续写默认历史有效。压缩器池化时已排除
             # 部分组中的 padding，整组 padding 则不能参与路由。
             active = F.pad(attention_mask, (end_pos - attention_mask.size(1), 0), value=1)
             has_tokens = active[:, :grouped_length].unflatten(1, (-1, ratio)).bool().any(-1)
-            index_score.masked_fill_(~has_tokens[:, None, :], -torch.inf)
 
-        # 7. 两级 TopK
-        if self.is_candidate_source:
-            # Level 1: 生成候选块 mask
-            candidates = select_candidate_blocks(
-                index_score,
-                compress_lens,
-                self.candidate_topk_blocks,
-                self.candidate_block_size
-            )
-            # 返回给后续层使用（通过 shared_attn）
-            return candidates, index_k_cache if self.owns_k else None
+        # 仅按查询分块，保留每一行完整的压缩组轴，避免局部 TopK 合并改变并列选择。
+        rows = max(1, _SCORE_TILE_ELEMENTS // max(1, bsz * self.n_heads * group_count))
+        topk = min(self.index_topk, group_count)
+        selections = []
+        for start in range(0, seqlen, rows):
+            tile = slice(start, start + rows)
+            scores = torch.einsum("bshd,btd->bsht", q[:, tile], index_k)
+            # 共享 K 和头权重精度不同时保留乘法的类型提升，避免接近的分数被截成并列。
+            scores.relu_()
+            scale = weights[:, tile, :, None]
+            scores = (scores.mul_(scale) if scores.dtype == scale.dtype else scores * scale).sum(dim=2)
+            scores.masked_fill_(group_positions >= compress_lens[tile], -torch.inf)
+            if segment_ids is not None:
+                visible = same_segment[:, None, :] & (group_id[:, None, :] == query_segments[:, tile, None])
+                scores.masked_fill_(~visible, -torch.inf)
+            if attention_mask is not None:
+                scores.masked_fill_(~has_tokens[:, None, :], -torch.inf)
 
-        if self.uses_candidates:
-            # Level 2: 在候选块内选择
-            index_score = index_score.masked_fill(~shared_candidates, -torch.inf)
+            if self.is_candidate_source:
+                selections.append(select_candidate_blocks(
+                    scores, compress_lens[tile], self.candidate_topk_blocks, self.candidate_block_size,
+                ))
+                continue
+            if self.uses_candidates:
+                scores.masked_fill_(~shared_candidates[:, tile], -torch.inf)
+            idxs = scores.topk(topk, dim=-1, sorted=False).indices.sort(dim=-1).values
+            valid = scores.gather(-1, idxs).isfinite()
+            selections.append(torch.where(valid, idxs + offset, -1).int())
 
-        # 8. TopK 选择
-        topk = min(self.index_topk, end_pos // ratio)
-        idxs = index_score.topk(topk, dim=-1, sorted=False).indices
-        # 按位置排序（sparse_attn 期望有序索引）
-        idxs = idxs.sort(dim=-1).values
-
-        # 9. 标记不可达位置为 -1，加上 offset
-        idxs = torch.where(index_score.gather(-1, idxs).isfinite(), idxs + offset, -1)
-
-        # 10. 返回 topk_idxs 和更新后的 index_k_cache（仅源层）
-        if self.owns_k:
-            return idxs.int(), index_k_cache
-        else:
-            return idxs.int(), None
+        return selections[0] if len(selections) == 1 else torch.cat(selections, dim=1)
 
 
 def select_candidate_blocks(

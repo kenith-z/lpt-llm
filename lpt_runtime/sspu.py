@@ -87,7 +87,6 @@ class SSPUKVCacheManager:
         self,
         segment_size: int = 2048,
         num_layers: int = 32,
-        num_kv_heads: int = 8,
         head_dim: int = 128,
         device: torch.device = torch.device('cpu'),
         dtype: torch.dtype = torch.float32,
@@ -96,14 +95,12 @@ class SSPUKVCacheManager:
         Args:
             segment_size: segment 大小
             num_layers: 层数
-            num_kv_heads: KV head 数量
             head_dim: head 维度
             device: 设备
             dtype: 数据类型
         """
         self.segment_size = segment_size
         self.num_layers = num_layers
-        self.num_kv_heads = num_kv_heads
         self.head_dim = head_dim
         self.device = device
         self.dtype = dtype
@@ -128,11 +125,11 @@ class SSPUKVCacheManager:
 
             for _ in range(max_segments):
                 k_cache = torch.zeros(
-                    batch_size, self.num_kv_heads, self.segment_size, self.head_dim,
+                    batch_size, 1, self.segment_size, self.head_dim,
                     device=self.device, dtype=self.dtype
                 )
                 v_cache = torch.zeros(
-                    batch_size, self.num_kv_heads, self.segment_size, self.head_dim,
+                    batch_size, 1, self.segment_size, self.head_dim,
                     device=self.device, dtype=self.dtype
                 )
                 self.segmented_cache[layer_id].append((k_cache, v_cache))
@@ -150,8 +147,8 @@ class SSPUKVCacheManager:
         Args:
             layer_id: 层 ID
             segment_idx: segment 索引
-            k: [B, n_kv_heads, L, head_dim] key
-            v: [B, n_kv_heads, L, head_dim] value
+            k: [B, 1, L, head_dim] 共享键
+            v: [B, 1, L, head_dim] 共享值
             start_pos: 在 segment 内的起始位置
         """
         if layer_id not in self.segmented_cache:
@@ -179,8 +176,8 @@ class SSPUKVCacheManager:
             segment_idx: segment 索引
 
         Returns:
-            k_cache: [B, n_kv_heads, segment_size, head_dim]
-            v_cache: [B, n_kv_heads, segment_size, head_dim]
+            k_cache: [B, 1, segment_size, head_dim]
+            v_cache: [B, 1, segment_size, head_dim]
         """
         if layer_id not in self.segmented_cache:
             raise KeyError(f"Layer {layer_id} not in cache")
